@@ -1,0 +1,677 @@
+package com.personal.shizukuvibetoggle.ui
+
+import android.app.Application
+import android.content.pm.PackageManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.personal.shizukuvibetoggle.data.VibePrefsStore
+import com.personal.shizukuvibetoggle.domain.SafeSettingsController
+import com.personal.shizukuvibetoggle.domain.SettingsDiffEngine
+import com.personal.shizukuvibetoggle.model.OriginalValueBackup
+import com.personal.shizukuvibetoggle.model.ScheduleAction
+import com.personal.shizukuvibetoggle.model.ScheduleConfig
+import com.personal.shizukuvibetoggle.model.SettingDiffEntry
+import com.personal.shizukuvibetoggle.model.SettingsNamespace
+import com.personal.shizukuvibetoggle.model.SettingsSnapshot
+import com.personal.shizukuvibetoggle.model.ShizukuStatus
+import com.personal.shizukuvibetoggle.model.SnapshotSettingEntry
+import com.personal.shizukuvibetoggle.model.TargetSettingConfig
+import com.personal.shizukuvibetoggle.schedule.ScheduleTimeCalculator
+import com.personal.shizukuvibetoggle.schedule.VibeAlarmScheduler
+import com.personal.shizukuvibetoggle.shizuku.ShizukuSettingsGateway
+import com.personal.shizukuvibetoggle.tile.VibeQuickTileService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+
+enum class AppTab(val label: String) {
+    SCAN("キー特定"),
+    TOGGLE("切替・タイル"),
+    SCHEDULE("自動切替"),
+}
+
+data class MainUiState(
+    val selectedTab: AppTab = AppTab.SCAN,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus(),
+    val isBusy: Boolean = false,
+    val busyMessage: String? = null,
+    val snackbarMessage: String? = null,
+
+    // Snapshot & diff scanner
+    val snapshot1: SettingsSnapshot? = null,
+    val snapshot2: SettingsSnapshot? = null,
+    val allDiffs: List<SettingDiffEntry> = emptyList(),
+    val filteredDiffs: List<SettingDiffEntry> = emptyList(),
+    val filteredSnapshotEntries: List<SnapshotSettingEntry> = emptyList(),
+    val showAllSnapshotEntries: Boolean = false,
+    val searchQuery: String = "",
+    val namespaceFilter: SettingsNamespace? = null,
+
+    // Target config & live value
+    val savedTarget: TargetSettingConfig = TargetSettingConfig(),
+    val editNamespace: SettingsNamespace = SettingsNamespace.SYSTEM,
+    val editKey: String = "",
+    val editOnValue: String = "1",
+    val editOffValue: String = "0",
+    val currentLiveValue: String? = null,
+    val hasFetchedLiveValue: Boolean = false,
+
+    // Backup safety
+    val originalBackup: OriginalValueBackup? = null,
+
+    // One-shot AlarmManager schedule
+    val scheduleConfig: ScheduleConfig = ScheduleConfig(),
+    val canScheduleExactAlarms: Boolean = true,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val store = VibePrefsStore(application)
+    private val gateway = ShizukuSettingsGateway(application)
+    private val controller = SafeSettingsController(gateway, store)
+    private val scheduler = VibeAlarmScheduler(application)
+
+    private val _uiState = MutableStateFlow(MainUiState())
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private var hasAutoRequestedPermission = false
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshShizukuStatus(allowAutoRequest = true)
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        refreshShizukuStatus(allowAutoRequest = false)
+    }
+
+    private val permissionResultListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == ShizukuSettingsGateway.REQUEST_CODE_SHIZUKU) {
+                refreshShizukuStatus(allowAutoRequest = false)
+                val granted = grantResult == PackageManager.PERMISSION_GRANTED
+                postMessage(
+                    if (granted) "Shizuku 権限が許可されました" else "Shizuku 権限が拒否されました",
+                )
+                if (granted) {
+                    refreshCurrentLiveValue(silent = true)
+                }
+            }
+        }
+
+    init {
+        loadPersistedState()
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        }
+        refreshShizukuStatus(allowAutoRequest = true)
+    }
+
+    override fun onCleared() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+        }
+        super.onCleared()
+    }
+
+    fun onResume() {
+        val schedule = store.getScheduleConfig()
+        val backup = store.getBackup()
+        _uiState.update {
+            it.copy(
+                scheduleConfig = schedule,
+                originalBackup = backup,
+                canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
+            )
+        }
+        refreshShizukuStatus(allowAutoRequest = false)
+        if (_uiState.value.shizukuStatus.isReady && _uiState.value.savedTarget.isConfigured()) {
+            refreshCurrentLiveValue(silent = true)
+        }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun consumeSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun refreshShizukuStatus(allowAutoRequest: Boolean = false) {
+        val status = gateway.queryStatus()
+        _uiState.update { it.copy(shizukuStatus = status) }
+
+        if (allowAutoRequest && status.isBinderAlive && !status.isPermissionGranted && !hasAutoRequestedPermission) {
+            hasAutoRequestedPermission = true
+            gateway.requestPermission()
+        } else if (status.isReady && _uiState.value.savedTarget.isConfigured() && !_uiState.value.hasFetchedLiveValue) {
+            refreshCurrentLiveValue(silent = true)
+        }
+    }
+
+    fun requestShizukuPermission() {
+        val status = gateway.queryStatus()
+        _uiState.update { it.copy(shizukuStatus = status) }
+        if (!status.isBinderAlive) {
+            postMessage("Shizuku が起動していません。先に Shizuku を起動してください。")
+            return
+        }
+        if (status.isPermissionGranted) {
+            postMessage("Shizuku 権限はすでに許可されています")
+            return
+        }
+        hasAutoRequestedPermission = true
+        val launched = gateway.requestPermission()
+        if (!launched) {
+            postMessage("Shizuku 権限リクエストの起動に失敗しました（Shizuku v11以降が必要です）")
+        }
+    }
+
+    // --- Snapshot & Diff Scanner ---
+
+    fun captureSnapshot(slot: Int) {
+        runBusy("スナップショット${slot}回目を取得中...") {
+            val result = gateway.listAll()
+            result.fold(
+                onSuccess = { snapshot ->
+                    withContext(Dispatchers.IO) {
+                        store.saveSnapshot(slot, snapshot)
+                    }
+                    _uiState.update { state ->
+                        val s1 = if (slot == 1) snapshot else state.snapshot1
+                        val s2 = if (slot == 2) snapshot else state.snapshot2
+                        recomputeScannerViews(
+                            state.copy(
+                                snapshot1 = s1,
+                                snapshot2 = s2,
+                                showAllSnapshotEntries = if (s1 != null && s2 != null) false else state.showAllSnapshotEntries,
+                            ),
+                        )
+                    }
+                    val count = snapshot.totalCount
+                    val diffHint = if (slot == 2 && _uiState.value.snapshot1 != null) {
+                        " / 差分 ${_uiState.value.allDiffs.size}件"
+                    } else {
+                        ""
+                    }
+                    postMessage("スナップショット${slot}回目を保存しました（${count}件$diffHint）")
+                },
+                onFailure = { error ->
+                    refreshShizukuStatus(allowAutoRequest = false)
+                    postMessage(error.message ?: "設定一覧の読み取りに失敗しました")
+                },
+            )
+        }
+    }
+
+    fun clearSnapshots() {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.clearSnapshots()
+        }
+        _uiState.update { state ->
+            state.copy(
+                snapshot1 = null,
+                snapshot2 = null,
+                allDiffs = emptyList(),
+                filteredDiffs = emptyList(),
+                filteredSnapshotEntries = emptyList(),
+                showAllSnapshotEntries = false,
+            )
+        }
+        postMessage("スナップショットをクリアしました")
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { state ->
+            recomputeScannerViews(state.copy(searchQuery = query))
+        }
+    }
+
+    fun updateNamespaceFilter(namespace: SettingsNamespace?) {
+        _uiState.update { state ->
+            recomputeScannerViews(state.copy(namespaceFilter = namespace))
+        }
+    }
+
+    fun setShowAllSnapshotEntries(showAll: Boolean) {
+        _uiState.update { state ->
+            recomputeScannerViews(state.copy(showAllSnapshotEntries = showAll))
+        }
+    }
+
+    fun adoptDiffEntry(entry: SettingDiffEntry) {
+        val suggestedOn = entry.beforeValue?.takeIf { it.isNotBlank() } ?: "1"
+        val suggestedOff = entry.afterValue?.takeIf { it.isNotBlank() } ?: "0"
+        val newConfig = TargetSettingConfig(
+            namespace = entry.namespace,
+            key = entry.key,
+            onValue = suggestedOn,
+            offValue = suggestedOff,
+        )
+        store.saveTargetConfig(newConfig)
+        VibeQuickTileService.requestTileUpdate(getApplication())
+
+        _uiState.update {
+            it.copy(
+                savedTarget = newConfig,
+                editNamespace = newConfig.namespace,
+                editKey = newConfig.key,
+                editOnValue = newConfig.onValue,
+                editOffValue = newConfig.offValue,
+                selectedTab = AppTab.TOGGLE,
+            )
+        }
+        postMessage("${entry.namespace.cliName}/${entry.key} を切替ターゲットに保存しました")
+        refreshCurrentLiveValue(silent = true)
+    }
+
+    fun adoptSnapshotEntry(entry: SnapshotSettingEntry) {
+        val currentVal = entry.value.ifBlank { "1" }
+        val alternateOff = if (currentVal == "0") "1" else "0"
+        val newConfig = TargetSettingConfig(
+            namespace = entry.namespace,
+            key = entry.key,
+            onValue = currentVal,
+            offValue = alternateOff,
+        )
+        store.saveTargetConfig(newConfig)
+        VibeQuickTileService.requestTileUpdate(getApplication())
+
+        _uiState.update {
+            it.copy(
+                savedTarget = newConfig,
+                editNamespace = newConfig.namespace,
+                editKey = newConfig.key,
+                editOnValue = newConfig.onValue,
+                editOffValue = newConfig.offValue,
+                selectedTab = AppTab.TOGGLE,
+            )
+        }
+        postMessage("${entry.namespace.cliName}/${entry.key} を切替ターゲットに保存しました")
+        refreshCurrentLiveValue(silent = true)
+    }
+
+    // --- Target Config & Manual Toggle ---
+
+    fun updateEditNamespace(namespace: SettingsNamespace) {
+        _uiState.update { it.copy(editNamespace = namespace) }
+    }
+
+    fun updateEditKey(key: String) {
+        _uiState.update { it.copy(editKey = key) }
+    }
+
+    fun updateEditOnValue(value: String) {
+        _uiState.update { it.copy(editOnValue = value) }
+    }
+
+    fun updateEditOffValue(value: String) {
+        _uiState.update { it.copy(editOffValue = value) }
+    }
+
+    fun swapOnOffValues() {
+        _uiState.update {
+            it.copy(
+                editOnValue = it.editOffValue,
+                editOffValue = it.editOnValue,
+            )
+        }
+    }
+
+    fun saveTargetConfig() {
+        val state = _uiState.value
+        val config = TargetSettingConfig(
+            namespace = state.editNamespace,
+            key = state.editKey.trim(),
+            onValue = state.editOnValue.trim(),
+            offValue = state.editOffValue.trim(),
+        )
+        if (!config.isConfigured()) {
+            postMessage("キー名・ON時の値・OFF時の値をすべて入力してください")
+            return
+        }
+        if (config.key.any { it.isWhitespace() }) {
+            postMessage("キー名に空白は含められません")
+            return
+        }
+        store.saveTargetConfig(config)
+        VibeQuickTileService.requestTileUpdate(getApplication())
+        _uiState.update {
+            it.copy(
+                savedTarget = config,
+                editKey = config.key,
+                editOnValue = config.onValue,
+                editOffValue = config.offValue,
+            )
+        }
+        postMessage("切替ターゲットを保存しました（タイルにも反映）")
+        refreshCurrentLiveValue(silent = true)
+    }
+
+    fun refreshCurrentLiveValue(silent: Boolean = false) {
+        val target = _uiState.value.savedTarget
+        if (!target.isConfigured()) {
+            if (!silent) postMessage("先に切替ターゲットを保存してください")
+            return
+        }
+        viewModelScope.launch {
+            val result = gateway.getValue(target.namespace, target.key)
+            result.fold(
+                onSuccess = { value ->
+                    store.saveLastKnownValue(value)
+                    VibeQuickTileService.requestTileUpdate(getApplication())
+                    _uiState.update {
+                        it.copy(
+                            currentLiveValue = value,
+                            hasFetchedLiveValue = true,
+                        )
+                    }
+                    if (!silent) {
+                        postMessage("現在値: ${value ?: "(未設定)"}")
+                    }
+                },
+                onFailure = { error ->
+                    if (!silent) {
+                        refreshShizukuStatus(allowAutoRequest = false)
+                        postMessage(error.message ?: "現在値の取得に失敗しました")
+                    }
+                },
+            )
+        }
+    }
+
+    fun toggleSavedTarget() {
+        val target = _uiState.value.savedTarget
+        if (!target.isConfigured()) {
+            postMessage("先に切替ターゲットを保存してください")
+            return
+        }
+        runBusy("設定を切り替え中...") {
+            val result = controller.toggleTarget(target)
+            result.fold(
+                onSuccess = { outcome ->
+                    store.saveLastKnownValue(outcome.appliedValue)
+                    VibeQuickTileService.requestTileUpdate(getApplication())
+                    _uiState.update {
+                        it.copy(
+                            currentLiveValue = outcome.appliedValue,
+                            hasFetchedLiveValue = true,
+                            originalBackup = outcome.backup ?: store.getBackup(),
+                        )
+                    }
+                    postMessage(outcome.message)
+                },
+                onFailure = { error ->
+                    refreshShizukuStatus(allowAutoRequest = false)
+                    postMessage(error.message ?: "切替に失敗しました")
+                },
+            )
+        }
+    }
+
+    fun applyExplicitMode(applyOn: Boolean) {
+        val target = _uiState.value.savedTarget
+        if (!target.isConfigured()) {
+            postMessage("先に切替ターゲットを保存してください")
+            return
+        }
+        val value = if (applyOn) target.onValue else target.offValue
+        val label = if (applyOn) "ON" else "OFF"
+        runBusy("${label}値を適用中...") {
+            val result = controller.applyValue(
+                namespace = target.namespace,
+                key = target.key,
+                newValue = value,
+                appliedAsOn = applyOn,
+            )
+            result.fold(
+                onSuccess = { outcome ->
+                    store.saveLastKnownValue(outcome.appliedValue)
+                    VibeQuickTileService.requestTileUpdate(getApplication())
+                    _uiState.update {
+                        it.copy(
+                            currentLiveValue = outcome.appliedValue,
+                            hasFetchedLiveValue = true,
+                            originalBackup = outcome.backup ?: store.getBackup(),
+                        )
+                    }
+                    postMessage(outcome.message)
+                },
+                onFailure = { error ->
+                    refreshShizukuStatus(allowAutoRequest = false)
+                    postMessage(error.message ?: "書き込みに失敗しました")
+                },
+            )
+        }
+    }
+
+    fun restoreOriginalBackup() {
+        runBusy("元の値へ復元中...") {
+            val result = controller.restoreOriginal()
+            result.fold(
+                onSuccess = { outcome ->
+                    store.saveLastKnownValue(outcome.appliedValue)
+                    VibeQuickTileService.requestTileUpdate(getApplication())
+                    _uiState.update {
+                        it.copy(
+                            currentLiveValue = outcome.appliedValue,
+                            hasFetchedLiveValue = true,
+                            originalBackup = store.getBackup(),
+                        )
+                    }
+                    postMessage(outcome.message)
+                },
+                onFailure = { error ->
+                    refreshShizukuStatus(allowAutoRequest = false)
+                    postMessage(error.message ?: "復元に失敗しました")
+                },
+            )
+        }
+    }
+
+    fun captureManualBackupForCurrentTarget() {
+        val target = _uiState.value.savedTarget
+        if (!target.isConfigured()) {
+            postMessage("先に切替ターゲットを保存してください")
+            return
+        }
+        runBusy("現在値を元値としてバックアップ中...") {
+            val result = gateway.getValue(target.namespace, target.key)
+            result.fold(
+                onSuccess = { value ->
+                    val backup = OriginalValueBackup(
+                        namespace = target.namespace,
+                        key = target.key,
+                        originalValue = value,
+                        backedUpAtEpochMs = System.currentTimeMillis(),
+                    )
+                    store.saveBackup(backup)
+                    store.saveLastKnownValue(value)
+                    _uiState.update {
+                        it.copy(
+                            originalBackup = backup,
+                            currentLiveValue = value,
+                            hasFetchedLiveValue = true,
+                        )
+                    }
+                    postMessage("元の値をバックアップしました: ${value ?: "(未設定)"}")
+                },
+                onFailure = { error ->
+                    postMessage(error.message ?: "バックアップ取得に失敗しました")
+                },
+            )
+        }
+    }
+
+    // --- One-Shot AlarmManager Schedule ---
+
+    fun setScheduleEnabled(action: ScheduleAction, enabled: Boolean) {
+        val state = _uiState.value
+        if (enabled && !state.savedTarget.isConfigured()) {
+            postMessage("先に「切替・タイル」タブで対象キーとON/OFFの値を保存してください")
+            return
+        }
+
+        val current = state.scheduleConfig
+        val updated = if (enabled) {
+            val hour = if (action == ScheduleAction.APPLY_OFF) current.offHour else current.onHour
+            val minute = if (action == ScheduleAction.APPLY_OFF) current.offMinute else current.onMinute
+            val scheduled = scheduler.scheduleOneShot(action, hour, minute)
+            val timeText = ScheduleTimeCalculator.formatEpochDateTime(scheduled.triggerAtEpochMs)
+            val exactNote = if (scheduled.isExact) "" else "（正確なアラーム未許可のため概算時刻）"
+            postMessage("${action.label}を $timeText に単発予約しました$exactNote")
+
+            when (action) {
+                ScheduleAction.APPLY_OFF -> current.copy(
+                    offEnabled = true,
+                    offTriggerAtEpochMs = scheduled.triggerAtEpochMs,
+                )
+                ScheduleAction.APPLY_ON -> current.copy(
+                    onEnabled = true,
+                    onTriggerAtEpochMs = scheduled.triggerAtEpochMs,
+                )
+            }
+        } else {
+            scheduler.cancel(action)
+            postMessage("${action.label}の単発予約を解除しました")
+            when (action) {
+                ScheduleAction.APPLY_OFF -> current.copy(
+                    offEnabled = false,
+                    offTriggerAtEpochMs = null,
+                )
+                ScheduleAction.APPLY_ON -> current.copy(
+                    onEnabled = false,
+                    onTriggerAtEpochMs = null,
+                )
+            }
+        }
+
+        store.saveScheduleConfig(updated)
+        _uiState.update {
+            it.copy(
+                scheduleConfig = updated,
+                canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
+            )
+        }
+    }
+
+    fun updateScheduleTime(action: ScheduleAction, hour: Int, minute: Int) {
+        val current = _uiState.value.scheduleConfig
+        val wasEnabled = when (action) {
+            ScheduleAction.APPLY_OFF -> current.offEnabled
+            ScheduleAction.APPLY_ON -> current.onEnabled
+        }
+
+        var updated = when (action) {
+            ScheduleAction.APPLY_OFF -> current.copy(offHour = hour, offMinute = minute)
+            ScheduleAction.APPLY_ON -> current.copy(onHour = hour, onMinute = minute)
+        }
+
+        if (wasEnabled) {
+            val scheduled = scheduler.scheduleOneShot(action, hour, minute)
+            updated = when (action) {
+                ScheduleAction.APPLY_OFF -> updated.copy(offTriggerAtEpochMs = scheduled.triggerAtEpochMs)
+                ScheduleAction.APPLY_ON -> updated.copy(onTriggerAtEpochMs = scheduled.triggerAtEpochMs)
+            }
+            val timeText = ScheduleTimeCalculator.formatEpochDateTime(scheduled.triggerAtEpochMs)
+            postMessage("${action.label}の単発予約を $timeText に更新しました")
+        }
+
+        store.saveScheduleConfig(updated)
+        _uiState.update {
+            it.copy(
+                scheduleConfig = updated,
+                canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
+            )
+        }
+    }
+
+    // --- Internal helpers ---
+
+    private fun loadPersistedState() {
+        val target = store.getTargetConfig()
+        val backup = store.getBackup()
+        val schedule = store.getScheduleConfig()
+        val lastKnown = store.getLastKnownValue()
+
+        _uiState.update {
+            it.copy(
+                savedTarget = target,
+                editNamespace = target.namespace,
+                editKey = target.key,
+                editOnValue = target.onValue,
+                editOffValue = target.offValue,
+                currentLiveValue = lastKnown,
+                originalBackup = backup,
+                scheduleConfig = schedule,
+                canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val s1 = store.loadSnapshot(1)
+            val s2 = store.loadSnapshot(2)
+            _uiState.update { state ->
+                recomputeScannerViews(state.copy(snapshot1 = s1, snapshot2 = s2))
+            }
+        }
+    }
+
+    private fun recomputeScannerViews(state: MainUiState): MainUiState {
+        val diffs = if (state.snapshot1 != null && state.snapshot2 != null) {
+            SettingsDiffEngine.computeDiff(state.snapshot1, state.snapshot2)
+        } else {
+            emptyList()
+        }
+        val filteredDiffs = SettingsDiffEngine.filterDiff(
+            entries = diffs,
+            query = state.searchQuery,
+            namespaceFilter = state.namespaceFilter,
+        )
+        val activeSnapshot = state.snapshot2 ?: state.snapshot1
+        val filteredSnapshot = if (activeSnapshot != null) {
+            SettingsDiffEngine.filterSnapshot(
+                snapshot = activeSnapshot,
+                query = state.searchQuery,
+                namespaceFilter = state.namespaceFilter,
+            ).take(MAX_SNAPSHOT_DISPLAY_COUNT)
+        } else {
+            emptyList()
+        }
+
+        return state.copy(
+            allDiffs = diffs,
+            filteredDiffs = filteredDiffs,
+            filteredSnapshotEntries = filteredSnapshot,
+        )
+    }
+
+    private fun runBusy(label: String, block: suspend () -> Unit) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = label) }
+            try {
+                block()
+            } finally {
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+            }
+        }
+    }
+
+    private fun postMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    companion object {
+        private const val MAX_SNAPSHOT_DISPLAY_COUNT = 200
+    }
+}
