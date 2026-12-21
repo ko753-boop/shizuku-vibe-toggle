@@ -113,9 +113,9 @@ class VibePrefsStore(
     }
 
     fun getWriteMethodMode(): WriteMethodMode {
-        val raw = prefs.getString(KEY_WRITE_METHOD_MODE, null) ?: return WriteMethodMode.AUTO
+        val raw = prefs.getString(KEY_WRITE_METHOD_MODE, null) ?: return WriteMethodMode.SHIZUKU_ONLY
         if (raw == "SYSTEM_ONLY") return WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY
-        return runCatching { WriteMethodMode.valueOf(raw) }.getOrDefault(WriteMethodMode.AUTO)
+        return runCatching { WriteMethodMode.valueOf(raw) }.getOrDefault(WriteMethodMode.SHIZUKU_ONLY)
     }
 
     fun saveWriteMethodMode(mode: WriteMethodMode) {

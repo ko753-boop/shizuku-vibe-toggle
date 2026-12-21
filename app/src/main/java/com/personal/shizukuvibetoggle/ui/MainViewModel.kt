@@ -45,7 +45,7 @@ data class MainUiState(
     val shizukuStatus: ShizukuStatus = ShizukuStatus(),
     val hasWriteSecureSettings: Boolean = false,
     val hasLocationPermission: Boolean = false,
-    val writeMethodMode: WriteMethodMode = WriteMethodMode.AUTO,
+    val writeMethodMode: WriteMethodMode = WriteMethodMode.SHIZUKU_ONLY,
     val selfGrantTestSummary: String? = null,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,
@@ -359,7 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val putResult = directAccessor.putValue(testNamespace, testKey, valueToWrite)
         return putResult.fold(
             onSuccess = {
-                "直接書込テスト成功 (${testNamespace.cliName}/$testKey = $valueToWrite / Shizuku不要で動作可能)"
+                "直接書込テスト成功 (${testNamespace.cliName}/$testKey = $valueToWrite)"
             },
             onFailure = { err ->
                 "直接書込テスト失敗 (${testNamespace.cliName}/$testKey = $valueToWrite): ${formatDetailedError(err)}"

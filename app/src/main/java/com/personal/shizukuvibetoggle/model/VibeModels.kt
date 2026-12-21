@@ -235,17 +235,17 @@ enum class WriteMethodMode(
     val shortLabel: String,
     val description: String,
 ) {
+    SHIZUKU_ONLY(
+        shortLabel = "Shizuku のみ (推奨)",
+        description = "Shizuku UserService (UID 2000) 経由で読み書きします。Galaxy Z Fold 7 / One UI 8 の VIB_FEEDBACK_MAGNITUDE は Shizuku が必須です。",
+    ),
     AUTO(
-        shortLabel = "自動 (直接優先→Shizuku)",
-        description = "WRITE_SECURE_SETTINGS 許可済みなら直接書込を試行し、失敗時のみ Shizuku へフォールバック",
+        shortLabel = "自動 (直接試行→Shizuku)",
+        description = "WRITE_SECURE_SETTINGS 許可済みなら直接書込を試行し、OS にブロックされた場合は Shizuku へフォールバックします。",
     ),
     WRITE_SECURE_SETTINGS_ONLY(
-        shortLabel = "WRITE_SECURE_SETTINGS のみ",
-        description = "Shizuku なしで直接 Settings.System.putInt 等を実行（検証・Shizuku不要運用向け）",
-    ),
-    SHIZUKU_ONLY(
-        shortLabel = "Shizuku のみ",
-        description = "常に Shizuku UserService (UID 2000) 経由で読み書き",
+        shortLabel = "直接書込のみ (検証用)",
+        description = "検証用: Shizuku を使わず Settings.System.putInt 等を直接実行します（Galaxy Z Fold 7 / One UI 8 の VIB_FEEDBACK_MAGNITUDE では OS 側でブロックされます）。",
     ),
 }
 

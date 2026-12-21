@@ -147,7 +147,7 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "WRITE_SECURE_SETTINGS / Shizuku・完全オフライン",
+                            text = "Shizuku連携・完全オフライン",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -186,10 +186,8 @@ fun MainScreen(
             ConnectionStatusCard(
                 status = uiState.shizukuStatus,
                 hasWriteSecureSettings = uiState.hasWriteSecureSettings,
-                isBusy = uiState.isBusy,
                 onRequestPermission = onRequestShizukuPermission,
                 onOpenShizukuApp = onOpenShizukuApp,
-                onGrantWriteSecureSettings = onGrantWriteSecureSettingsViaShizuku,
                 onRefresh = onRefreshStatus,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
@@ -273,21 +271,19 @@ fun MainScreen(
 private fun ConnectionStatusCard(
     status: ShizukuStatus,
     hasWriteSecureSettings: Boolean,
-    isBusy: Boolean,
     onRequestPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
-    onGrantWriteSecureSettings: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isAnyReady = hasWriteSecureSettings || status.isReady
+    val isReady = status.isReady
     val containerColor = when {
-        hasWriteSecureSettings || status.isReady -> MaterialTheme.colorScheme.tertiaryContainer
+        status.isReady -> MaterialTheme.colorScheme.tertiaryContainer
         status.isBinderAlive -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.errorContainer
     }
     val contentColor = when {
-        hasWriteSecureSettings || status.isReady -> MaterialTheme.colorScheme.onTertiaryContainer
+        status.isReady -> MaterialTheme.colorScheme.onTertiaryContainer
         status.isBinderAlive -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onErrorContainer
     }
@@ -313,12 +309,12 @@ private fun ConnectionStatusCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
-                        imageVector = if (isAnyReady) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                        imageVector = if (isReady) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                         contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
                     Text(
-                        text = "接続・権限ステータス",
+                        text = "Shizuku 接続ステータス",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
@@ -343,10 +339,12 @@ private fun ConnectionStatusCard(
                     label = "Shizuku権限",
                     value = if (status.isPermissionGranted) "あり" else "なし",
                 )
-                StatusPill(
-                    label = "WRITE_SECURE_SETTINGS",
-                    value = if (hasWriteSecureSettings) "許可済" else "未許可",
-                )
+                if (hasWriteSecureSettings) {
+                    StatusPill(
+                        label = "SECURE権限(検証)",
+                        value = "許可済",
+                    )
+                }
             }
 
             FlowRow(
@@ -378,18 +376,6 @@ private fun ConnectionStatusCard(
                         Icon(Icons.Rounded.Security, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Shizuku 権限をリクエスト")
-                    }
-                }
-
-                if (status.isReady && !hasWriteSecureSettings) {
-                    Button(
-                        onClick = onGrantWriteSecureSettings,
-                        enabled = !isBusy,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Rounded.AdminPanelSettings, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Shizukuで WRITE_SECURE_SETTINGS を自分に付与")
                     }
                 }
             }
@@ -849,7 +835,7 @@ private fun ToggleTileTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Write method mode & WRITE_SECURE_SETTINGS self-grant card
+        // Write method mode card (Shizuku recommended + experimental WRITE_SECURE_SETTINGS verification)
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -857,7 +843,7 @@ private fun ToggleTileTab(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "書込方式 (WRITE_SECURE_SETTINGS / Shizuku)",
+                        text = "書込方式 (通常利用は Shizuku のみ推奨)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
@@ -881,46 +867,48 @@ private fun ToggleTileTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    if (uiState.shizukuStatus.isReady) {
-                        Button(
-                            onClick = onGrantWriteSecureSettings,
-                            enabled = !uiState.isBusy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.AdminPanelSettings, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                if (uiState.hasWriteSecureSettings) {
-                                    "WRITE_SECURE_SETTINGS 再付与 & 直接書込テスト"
-                                } else {
-                                    "Shizukuで WRITE_SECURE_SETTINGS を自分に付与"
-                                },
-                            )
-                        }
-                    }
+                    Text(
+                        text = "※ Galaxy Z Fold 7 / One UI 8 では VIB_FEEDBACK_MAGNITUDE の直接書込は OS 側でブロックされるため、通常利用は「Shizuku のみ (推奨)」をお使いください。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                    if (uiState.hasWriteSecureSettings) {
-                        FilledTonalButton(
-                            onClick = onRunDirectWriteVerification,
-                            enabled = !uiState.isBusy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("WRITE_SECURE_SETTINGS 直接書込テスト (Shizuku不要)")
-                        }
+                    if (uiState.writeMethodMode != WriteMethodMode.SHIZUKU_ONLY || uiState.selfGrantTestSummary != null) {
+                        HorizontalDivider()
                         Text(
-                            text = "✓ WRITE_SECURE_SETTINGS 許可済み — 手動切替・クイック設定タイル・自動切替は Shizuku 未起動でも動作します。",
+                            text = "検証用: WRITE_SECURE_SETTINGS (${if (uiState.hasWriteSecureSettings) "許可済" else "未許可"})",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    } else if (!uiState.shizukuStatus.isReady) {
-                        Text(
-                            text = "※ WRITE_SECURE_SETTINGS を付与するには、Shizuku を1回起動して上のボタンから付与するか、PC から adb shell pm grant を実行してください。",
-                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (uiState.shizukuStatus.isReady) {
+                            OutlinedButton(
+                                onClick = onGrantWriteSecureSettings,
+                                enabled = !uiState.isBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.AdminPanelSettings, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (uiState.hasWriteSecureSettings) {
+                                        "検証: WRITE_SECURE_SETTINGS 再付与 & 直接書込テスト"
+                                    } else {
+                                        "検証: Shizukuで WRITE_SECURE_SETTINGS を付与"
+                                    },
+                                )
+                            }
+                        }
+                        if (uiState.hasWriteSecureSettings) {
+                            OutlinedButton(
+                                onClick = onRunDirectWriteVerification,
+                                enabled = !uiState.isBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("検証: 直接書込テストを実行")
+                            }
+                        }
                     }
 
                     uiState.selfGrantTestSummary?.let { summary ->
@@ -1184,7 +1172,7 @@ private fun ToggleTileTab(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます。WRITE_SECURE_SETTINGS 許可時は Shizuku 未起動でも動作します。",
+                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます（Galaxy Z Fold 7 / One UI 8 の VIB_FEEDBACK_MAGNITUDE では Shizuku 起動・許可済みの状態で動作します）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
