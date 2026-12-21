@@ -22,30 +22,47 @@ class SettingsShellService : ISettingsShellService.Stub {
     constructor(context: Context) : super()
 
     override fun destroy() {
-        exitProcess(0)
+        // Allow the Binder transaction to reply cleanly before terminating the helper process.
+        Thread {
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+            }
+            exitProcess(0)
+        }.apply {
+            isDaemon = true
+            start()
+        }
     }
 
     override fun listSettings(namespaceName: String?): String {
-        val ns = validateNamespace(namespaceName) ?: return "ERR:不正な領域名です ($namespaceName)"
+        val ns = validateNamespace(namespaceName)
+            ?: return "ERR:IllegalArgumentException: 不正な領域名です ($namespaceName)"
         return runSettingsCommand(listOf(SETTINGS_BIN, "list", ns))
     }
 
     override fun getSetting(namespaceName: String?, key: String?): String {
-        val ns = validateNamespace(namespaceName) ?: return "ERR:不正な領域名です ($namespaceName)"
-        val cleanKey = validateKey(key) ?: return "ERR:不正なキー名です ($key)"
+        val ns = validateNamespace(namespaceName)
+            ?: return "ERR:IllegalArgumentException: 不正な領域名です ($namespaceName)"
+        val cleanKey = validateKey(key)
+            ?: return "ERR:IllegalArgumentException: 不正なキー名です ($key)"
         return runSettingsCommand(listOf(SETTINGS_BIN, "get", ns, cleanKey))
     }
 
     override fun putSetting(namespaceName: String?, key: String?, value: String?): String {
-        val ns = validateNamespace(namespaceName) ?: return "ERR:不正な領域名です ($namespaceName)"
-        val cleanKey = validateKey(key) ?: return "ERR:不正なキー名です ($key)"
-        if (value == null) return "ERR:書き込む値がnullです"
+        val ns = validateNamespace(namespaceName)
+            ?: return "ERR:IllegalArgumentException: 不正な領域名です ($namespaceName)"
+        val cleanKey = validateKey(key)
+            ?: return "ERR:IllegalArgumentException: 不正なキー名です ($key)"
+        if (value == null) return "ERR:IllegalArgumentException: 書き込む値がnullです"
         return runSettingsCommand(listOf(SETTINGS_BIN, "put", ns, cleanKey, value))
     }
 
     override fun deleteSetting(namespaceName: String?, key: String?): String {
-        val ns = validateNamespace(namespaceName) ?: return "ERR:不正な領域名です ($namespaceName)"
-        val cleanKey = validateKey(key) ?: return "ERR:不正なキー名です ($key)"
+        val ns = validateNamespace(namespaceName)
+            ?: return "ERR:IllegalArgumentException: 不正な領域名です ($namespaceName)"
+        val cleanKey = validateKey(key)
+            ?: return "ERR:IllegalArgumentException: 不正なキー名です ($key)"
         return runSettingsCommand(listOf(SETTINGS_BIN, "delete", ns, cleanKey))
     }
 
@@ -67,25 +84,35 @@ class SettingsShellService : ISettingsShellService.Stub {
             process = ProcessBuilder(command).start()
             val stdoutBuilder = StringBuilder()
             val stderrBuilder = StringBuilder()
+            var outError: Throwable? = null
+            var errError: Throwable? = null
 
             val outThread = Thread {
-                BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                    val buffer = CharArray(4096)
-                    while (true) {
-                        val read = reader.read(buffer)
-                        if (read == -1) break
-                        stdoutBuilder.append(buffer, 0, read)
+                try {
+                    BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
+                        val buffer = CharArray(4096)
+                        while (true) {
+                            val read = reader.read(buffer)
+                            if (read == -1) break
+                            stdoutBuilder.append(buffer, 0, read)
+                        }
                     }
+                } catch (t: Throwable) {
+                    outError = t
                 }
             }
             val errThread = Thread {
-                BufferedReader(InputStreamReader(process.errorStream, Charsets.UTF_8)).use { reader ->
-                    val buffer = CharArray(1024)
-                    while (true) {
-                        val read = reader.read(buffer)
-                        if (read == -1) break
-                        stderrBuilder.append(buffer, 0, read)
+                try {
+                    BufferedReader(InputStreamReader(process.errorStream, Charsets.UTF_8)).use { reader ->
+                        val buffer = CharArray(1024)
+                        while (true) {
+                            val read = reader.read(buffer)
+                            if (read == -1) break
+                            stderrBuilder.append(buffer, 0, read)
+                        }
                     }
+                } catch (t: Throwable) {
+                    errError = t
                 }
             }
 
@@ -95,25 +122,38 @@ class SettingsShellService : ISettingsShellService.Stub {
             val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
-                return "ERR:settings コマンドがタイムアウトしました"
+                return "ERR:TimeoutException: settings コマンドがタイムアウトしました (${COMMAND_TIMEOUT_SECONDS}秒, cmd=${command.joinToString(" ")})"
             }
 
             outThread.join(2000)
             errThread.join(2000)
 
             val exitCode = process.exitValue()
+            val stderrText = stderrBuilder.toString().trim()
+            val stdoutText = stdoutBuilder.toString().trim()
+
             if (exitCode == 0) {
-                "OK:$stdoutBuilder"
-            } else {
-                val errText = stderrBuilder.toString().trim().ifEmpty {
-                    stdoutBuilder.toString().trim().ifEmpty { "exitCode=$exitCode" }
+                if (outError != null) {
+                    "ERR:${outError!!.javaClass.simpleName}: stdout読取エラー (${outError!!.message})"
+                } else {
+                    "OK:$stdoutBuilder"
                 }
-                "ERR:$errText"
+            } else {
+                val detailParts = buildList {
+                    add("exitCode=$exitCode")
+                    if (stderrText.isNotEmpty()) add("stderr=$stderrText")
+                    if (stdoutText.isNotEmpty()) add("stdout=$stdoutText")
+                    errError?.let { add("errStream=${it.javaClass.simpleName}:${it.message}") }
+                    add("cmd=${command.joinToString(" ")}")
+                }
+                "ERR:${detailParts.joinToString(" | ")}"
             }
         } catch (t: Throwable) {
-            "ERR:${t.javaClass.simpleName}: ${t.message}"
+            "ERR:${t.javaClass.name}: ${t.message ?: "(no message)"} | cmd=${command.joinToString(" ")}"
         } finally {
-            process?.destroy()
+            if (process?.isAlive == true) {
+                process.destroyForcibly()
+            }
         }
     }
 

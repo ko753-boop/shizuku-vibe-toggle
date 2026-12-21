@@ -10,6 +10,7 @@ interface SettingsGateway {
     suspend fun getValue(namespace: SettingsNamespace, key: String): Result<String?>
     suspend fun putValue(namespace: SettingsNamespace, key: String, value: String): Result<Unit>
     suspend fun deleteValue(namespace: SettingsNamespace, key: String): Result<Unit>
+    fun lastExecutionSummary(): String? = null
 }
 
 interface BackupRepository {
@@ -23,6 +24,7 @@ data class ApplyOutcome(
     val appliedAsOn: Boolean?,
     val backup: OriginalValueBackup?,
     val message: String,
+    val backendSummary: String? = null,
 )
 
 /**
@@ -53,11 +55,14 @@ class SafeSettingsController(
         }
 
         return gateway.putValue(namespace, cleanKey, newValue).map {
+            val backend = gateway.lastExecutionSummary()
+            val viaSuffix = backend?.let { " [$it]" } ?: ""
             ApplyOutcome(
                 appliedValue = newValue,
                 appliedAsOn = appliedAsOn,
                 backup = backup,
-                message = "${namespace.cliName}/$cleanKey を「$newValue」に変更しました",
+                message = "${namespace.cliName}/$cleanKey を「$newValue」に変更しました$viaSuffix",
+                backendSummary = backend,
             )
         }
     }
@@ -74,11 +79,14 @@ class SafeSettingsController(
 
         return gateway.putValue(config.namespace, config.key.trim(), targetValue).map {
             val label = if (targetIsOn) "ON" else "OFF"
+            val backend = gateway.lastExecutionSummary()
+            val viaSuffix = backend?.let { " [$it]" } ?: ""
             ApplyOutcome(
                 appliedValue = targetValue,
                 appliedAsOn = targetIsOn,
                 backup = backup,
-                message = "$label へ切替 (${config.namespace.cliName}/${config.key} = $targetValue)",
+                message = "$label へ切替 (${config.namespace.cliName}/${config.key} = $targetValue)$viaSuffix",
+                backendSummary = backend,
             )
         }
     }
@@ -95,11 +103,14 @@ class SafeSettingsController(
 
         return writeResult.map {
             val restoredLabel = backup.originalValue ?: "(未設定に削除)"
+            val backend = gateway.lastExecutionSummary()
+            val viaSuffix = backend?.let { " [$it]" } ?: ""
             ApplyOutcome(
                 appliedValue = backup.originalValue,
                 appliedAsOn = null,
                 backup = backup,
-                message = "元の値へ復元しました: ${backup.namespace.cliName}/${backup.key} = $restoredLabel",
+                message = "元の値へ復元しました: ${backup.namespace.cliName}/${backup.key} = $restoredLabel$viaSuffix",
+                backendSummary = backend,
             )
         }
     }

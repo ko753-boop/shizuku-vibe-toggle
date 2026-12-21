@@ -4,9 +4,12 @@ import android.app.Application
 import android.content.pm.PackageManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.personal.shizukuvibetoggle.data.AndroidSystemSettingsAccessor
 import com.personal.shizukuvibetoggle.data.VibePrefsStore
+import com.personal.shizukuvibetoggle.domain.HybridSettingsGateway
 import com.personal.shizukuvibetoggle.domain.SafeSettingsController
 import com.personal.shizukuvibetoggle.domain.SettingsDiffEngine
+import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
 import com.personal.shizukuvibetoggle.model.OriginalValueBackup
 import com.personal.shizukuvibetoggle.model.ScheduleAction
 import com.personal.shizukuvibetoggle.model.ScheduleConfig
@@ -16,6 +19,7 @@ import com.personal.shizukuvibetoggle.model.SettingsSnapshot
 import com.personal.shizukuvibetoggle.model.ShizukuStatus
 import com.personal.shizukuvibetoggle.model.SnapshotSettingEntry
 import com.personal.shizukuvibetoggle.model.TargetSettingConfig
+import com.personal.shizukuvibetoggle.model.WriteMethodMode
 import com.personal.shizukuvibetoggle.schedule.ScheduleTimeCalculator
 import com.personal.shizukuvibetoggle.schedule.VibeAlarmScheduler
 import com.personal.shizukuvibetoggle.shizuku.ShizukuSettingsGateway
@@ -38,9 +42,12 @@ enum class AppTab(val label: String) {
 data class MainUiState(
     val selectedTab: AppTab = AppTab.SCAN,
     val shizukuStatus: ShizukuStatus = ShizukuStatus(),
+    val canWriteSystemSettings: Boolean = false,
+    val writeMethodMode: WriteMethodMode = WriteMethodMode.AUTO,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,
     val snackbarMessage: String? = null,
+    val executionLogs: List<ExecutionLogEntry> = emptyList(),
 
     // Snapshot & diff scanner
     val snapshot1: SettingsSnapshot? = null,
@@ -67,13 +74,46 @@ data class MainUiState(
     // One-shot AlarmManager schedule
     val scheduleConfig: ScheduleConfig = ScheduleConfig(),
     val canScheduleExactAlarms: Boolean = true,
-)
+) {
+    fun canWriteNamespace(namespace: SettingsNamespace): Boolean {
+        val directAvailable = namespace == SettingsNamespace.SYSTEM && canWriteSystemSettings
+        return when (writeMethodMode) {
+            WriteMethodMode.AUTO -> directAvailable || shizukuStatus.isReady
+            WriteMethodMode.SYSTEM_ONLY -> directAvailable
+            WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
+        }
+    }
+
+    fun canReadNamespace(namespace: SettingsNamespace): Boolean {
+        val directReadable = namespace == SettingsNamespace.SYSTEM
+        return when (writeMethodMode) {
+            WriteMethodMode.AUTO -> directReadable || shizukuStatus.isReady
+            WriteMethodMode.SYSTEM_ONLY -> directReadable
+            WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
+        }
+    }
+
+    val canOperateSavedTarget: Boolean
+        get() = !isBusy && savedTarget.isConfigured() && canWriteNamespace(savedTarget.namespace)
+
+    val canReadSavedTarget: Boolean
+        get() = !isBusy && savedTarget.isConfigured() && canReadNamespace(savedTarget.namespace)
+
+    val canRestoreBackup: Boolean
+        get() = !isBusy && originalBackup != null && canWriteNamespace(originalBackup.namespace)
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = VibePrefsStore(application)
-    private val gateway = ShizukuSettingsGateway(application)
-    private val controller = SafeSettingsController(gateway, store)
+    private val directAccessor = AndroidSystemSettingsAccessor(application)
+    private val shizukuGateway = ShizukuSettingsGateway(application)
+    private val hybridGateway = HybridSettingsGateway(
+        directAccessor = directAccessor,
+        shizukuGateway = shizukuGateway,
+        modeProvider = { _uiState.value.writeMethodMode },
+    )
+    private val controller = SafeSettingsController(hybridGateway, store)
     private val scheduler = VibeAlarmScheduler(application)
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -86,6 +126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        shizukuGateway.releaseConnectionAsync()
         refreshShizukuStatus(allowAutoRequest = false)
     }
 
@@ -114,6 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        shizukuGateway.releaseConnectionAsync()
         runCatching {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
             Shizuku.removeBinderDeadListener(binderDeadListener)
@@ -125,17 +167,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onResume() {
         val schedule = store.getScheduleConfig()
         val backup = store.getBackup()
+        val canWriteSystem = directAccessor.canWriteSystemSettings()
+        val mode = store.getWriteMethodMode()
         _uiState.update {
             it.copy(
                 scheduleConfig = schedule,
                 originalBackup = backup,
+                canWriteSystemSettings = canWriteSystem,
+                writeMethodMode = mode,
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
             )
         }
         refreshShizukuStatus(allowAutoRequest = false)
-        if (_uiState.value.shizukuStatus.isReady && _uiState.value.savedTarget.isConfigured()) {
+        if (_uiState.value.canReadSavedTarget) {
             refreshCurrentLiveValue(silent = true)
         }
+    }
+
+    fun onStop() {
+        // Release the non-daemon Shizuku UserService cleanly when leaving the screen
+        shizukuGateway.releaseConnectionAsync()
     }
 
     fun selectTab(tab: AppTab) {
@@ -146,20 +197,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    fun clearExecutionLogs() {
+        _uiState.update { it.copy(executionLogs = emptyList()) }
+    }
+
+    fun updateWriteMethodMode(mode: WriteMethodMode) {
+        store.saveWriteMethodMode(mode)
+        VibeQuickTileService.requestTileUpdate(getApplication())
+        _uiState.update {
+            it.copy(
+                writeMethodMode = mode,
+                canWriteSystemSettings = directAccessor.canWriteSystemSettings(),
+            )
+        }
+        postMessage("書込方式を「${mode.shortLabel}」に変更しました")
+        if (_uiState.value.canReadSavedTarget) {
+            refreshCurrentLiveValue(silent = true)
+        }
+    }
+
     fun refreshShizukuStatus(allowAutoRequest: Boolean = false) {
-        val status = gateway.queryStatus()
-        _uiState.update { it.copy(shizukuStatus = status) }
+        val status = shizukuGateway.queryStatus()
+        val canWriteSystem = directAccessor.canWriteSystemSettings()
+        _uiState.update {
+            it.copy(
+                shizukuStatus = status,
+                canWriteSystemSettings = canWriteSystem,
+            )
+        }
 
         if (allowAutoRequest && status.isBinderAlive && !status.isPermissionGranted && !hasAutoRequestedPermission) {
             hasAutoRequestedPermission = true
-            gateway.requestPermission()
-        } else if (status.isReady && _uiState.value.savedTarget.isConfigured() && !_uiState.value.hasFetchedLiveValue) {
+            shizukuGateway.requestPermission()
+        } else if (_uiState.value.canReadSavedTarget && !_uiState.value.hasFetchedLiveValue) {
             refreshCurrentLiveValue(silent = true)
         }
     }
 
     fun requestShizukuPermission() {
-        val status = gateway.queryStatus()
+        val status = shizukuGateway.queryStatus()
         _uiState.update { it.copy(shizukuStatus = status) }
         if (!status.isBinderAlive) {
             postMessage("Shizuku が起動していません。先に Shizuku を起動してください。")
@@ -170,7 +246,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         hasAutoRequestedPermission = true
-        val launched = gateway.requestPermission()
+        val launched = shizukuGateway.requestPermission()
         if (!launched) {
             postMessage("Shizuku 権限リクエストの起動に失敗しました（Shizuku v11以降が必要です）")
         }
@@ -180,7 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun captureSnapshot(slot: Int) {
         runBusy("スナップショット${slot}回目を取得中...") {
-            val result = gateway.listAll()
+            val result = hybridGateway.listAll()
             result.fold(
                 onSuccess = { snapshot ->
                     withContext(Dispatchers.IO) {
@@ -203,11 +279,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         ""
                     }
-                    postMessage("スナップショット${slot}回目を保存しました（${count}件$diffHint）")
+                    val msg = "スナップショット${slot}回目を保存しました（${count}件$diffHint）"
+                    appendLog(isError = false, backend = "Shizuku", message = msg)
+                    postMessage(msg)
                 },
                 onFailure = { error ->
                     refreshShizukuStatus(allowAutoRequest = false)
-                    postMessage(error.message ?: "設定一覧の読み取りに失敗しました")
+                    val detail = formatDetailedError(error)
+                    appendLog(isError = true, backend = "Shizuku", message = "スキャン失敗: $detail")
+                    postMessage(detail)
                 },
             )
         }
@@ -364,11 +444,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val result = gateway.getValue(target.namespace, target.key)
+            val result = hybridGateway.getValue(target.namespace, target.key)
             result.fold(
                 onSuccess = { value ->
                     store.saveLastKnownValue(value)
                     VibeQuickTileService.requestTileUpdate(getApplication())
+                    val backend = hybridGateway.lastExecutionSummary() ?: "-"
                     _uiState.update {
                         it.copy(
                             currentLiveValue = value,
@@ -376,13 +457,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (!silent) {
-                        postMessage("現在値: ${value ?: "(未設定)"}")
+                        val msg = "現在値: ${value ?: "(未設定)"} [$backend]"
+                        appendLog(isError = false, backend = backend, message = msg)
+                        postMessage(msg)
                     }
                 },
                 onFailure = { error ->
                     if (!silent) {
                         refreshShizukuStatus(allowAutoRequest = false)
-                        postMessage(error.message ?: "現在値の取得に失敗しました")
+                        val detail = formatDetailedError(error)
+                        appendLog(
+                            isError = true,
+                            backend = _uiState.value.writeMethodMode.shortLabel,
+                            message = "現在値取得失敗: $detail",
+                        )
+                        postMessage(detail)
                     }
                 },
             )
@@ -408,11 +497,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             originalBackup = outcome.backup ?: store.getBackup(),
                         )
                     }
+                    appendLog(
+                        isError = false,
+                        backend = outcome.backendSummary ?: "-",
+                        message = outcome.message,
+                    )
                     postMessage(outcome.message)
                 },
                 onFailure = { error ->
                     refreshShizukuStatus(allowAutoRequest = false)
-                    postMessage(error.message ?: "切替に失敗しました")
+                    val detail = formatDetailedError(error)
+                    appendLog(
+                        isError = true,
+                        backend = _uiState.value.writeMethodMode.shortLabel,
+                        message = "切替失敗: $detail",
+                    )
+                    postMessage(detail)
                 },
             )
         }
@@ -444,11 +544,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             originalBackup = outcome.backup ?: store.getBackup(),
                         )
                     }
+                    appendLog(
+                        isError = false,
+                        backend = outcome.backendSummary ?: "-",
+                        message = outcome.message,
+                    )
                     postMessage(outcome.message)
                 },
                 onFailure = { error ->
                     refreshShizukuStatus(allowAutoRequest = false)
-                    postMessage(error.message ?: "書き込みに失敗しました")
+                    val detail = formatDetailedError(error)
+                    appendLog(
+                        isError = true,
+                        backend = _uiState.value.writeMethodMode.shortLabel,
+                        message = "${label}値適用失敗: $detail",
+                    )
+                    postMessage(detail)
                 },
             )
         }
@@ -468,11 +579,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             originalBackup = store.getBackup(),
                         )
                     }
+                    appendLog(
+                        isError = false,
+                        backend = outcome.backendSummary ?: "-",
+                        message = outcome.message,
+                    )
                     postMessage(outcome.message)
                 },
                 onFailure = { error ->
                     refreshShizukuStatus(allowAutoRequest = false)
-                    postMessage(error.message ?: "復元に失敗しました")
+                    val detail = formatDetailedError(error)
+                    appendLog(
+                        isError = true,
+                        backend = _uiState.value.writeMethodMode.shortLabel,
+                        message = "復元失敗: $detail",
+                    )
+                    postMessage(detail)
                 },
             )
         }
@@ -485,7 +607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         runBusy("現在値を元値としてバックアップ中...") {
-            val result = gateway.getValue(target.namespace, target.key)
+            val result = hybridGateway.getValue(target.namespace, target.key)
             result.fold(
                 onSuccess = { value ->
                     val backup = OriginalValueBackup(
@@ -496,6 +618,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     store.saveBackup(backup)
                     store.saveLastKnownValue(value)
+                    val backend = hybridGateway.lastExecutionSummary() ?: "-"
                     _uiState.update {
                         it.copy(
                             originalBackup = backup,
@@ -503,10 +626,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             hasFetchedLiveValue = true,
                         )
                     }
-                    postMessage("元の値をバックアップしました: ${value ?: "(未設定)"}")
+                    val msg = "元の値をバックアップしました: ${value ?: "(未設定)"} [$backend]"
+                    appendLog(isError = false, backend = backend, message = msg)
+                    postMessage(msg)
                 },
                 onFailure = { error ->
-                    postMessage(error.message ?: "バックアップ取得に失敗しました")
+                    val detail = formatDetailedError(error)
+                    appendLog(
+                        isError = true,
+                        backend = _uiState.value.writeMethodMode.shortLabel,
+                        message = "元値保存失敗: $detail",
+                    )
+                    postMessage(detail)
                 },
             )
         }
@@ -602,6 +733,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val backup = store.getBackup()
         val schedule = store.getScheduleConfig()
         val lastKnown = store.getLastKnownValue()
+        val mode = store.getWriteMethodMode()
+        val canWriteSystem = directAccessor.canWriteSystemSettings()
 
         _uiState.update {
             it.copy(
@@ -613,6 +746,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentLiveValue = lastKnown,
                 originalBackup = backup,
                 scheduleConfig = schedule,
+                writeMethodMode = mode,
+                canWriteSystemSettings = canWriteSystem,
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
             )
         }
@@ -667,11 +802,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun appendLog(isError: Boolean, backend: String, message: String) {
+        val entry = ExecutionLogEntry(
+            timestampEpochMs = System.currentTimeMillis(),
+            isError = isError,
+            backendLabel = backend,
+            message = message,
+        )
+        _uiState.update { state ->
+            state.copy(executionLogs = (listOf(entry) + state.executionLogs).take(MAX_LOG_ENTRIES))
+        }
+    }
+
+    private fun formatDetailedError(error: Throwable): String {
+        val base = error.message?.takeIf { it.isNotBlank() } ?: "(no message)"
+        val cls = error.javaClass.simpleName
+        return if (base.startsWith("$cls:")) base else "$cls: $base"
+    }
+
     private fun postMessage(message: String) {
         _uiState.update { it.copy(snackbarMessage = message) }
     }
 
     companion object {
         private const val MAX_SNAPSHOT_DISPLAY_COUNT = 200
+        private const val MAX_LOG_ENTRIES = 12
     }
 }

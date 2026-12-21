@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
                     onRefreshStatus = { viewModel.refreshShizukuStatus(allowAutoRequest = false) },
                     onRequestShizukuPermission = viewModel::requestShizukuPermission,
                     onOpenShizukuApp = ::openShizukuApp,
+                    onOpenWriteSettingsPermission = ::openWriteSettingsPermission,
                     onOpenSoundSettings = ::openSoundSettings,
                     onRequestAddQuickTile = ::requestAddQuickSettingsTile,
                     onOpenExactAlarmSettings = ::openExactAlarmSettings,
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
                     onShowAllSnapshotEntriesChange = viewModel::setShowAllSnapshotEntries,
                     onAdoptDiffEntry = viewModel::adoptDiffEntry,
                     onAdoptSnapshotEntry = viewModel::adoptSnapshotEntry,
+                    onWriteMethodModeChange = viewModel::updateWriteMethodMode,
                     onEditNamespaceChange = viewModel::updateEditNamespace,
                     onEditKeyChange = viewModel::updateEditKey,
                     onEditOnValueChange = viewModel::updateEditOnValue,
@@ -60,6 +62,7 @@ class MainActivity : ComponentActivity() {
                     onApplyExplicitMode = viewModel::applyExplicitMode,
                     onRestoreOriginalBackup = viewModel::restoreOriginalBackup,
                     onCaptureManualBackup = viewModel::captureManualBackupForCurrentTarget,
+                    onClearExecutionLogs = viewModel::clearExecutionLogs,
                     onSetScheduleEnabled = viewModel::setScheduleEnabled,
                     onUpdateScheduleTime = viewModel::updateScheduleTime,
                     onConsumeSnackbar = viewModel::consumeSnackbar,
@@ -73,12 +76,32 @@ class MainActivity : ComponentActivity() {
         viewModel.onResume()
     }
 
+    override fun onStop() {
+        viewModel.onStop()
+        super.onStop()
+    }
+
     private fun openShizukuApp() {
         val launchIntent = packageManager.getLaunchIntentForPackage(ShizukuSettingsGateway.SHIZUKU_PACKAGE)
         if (launchIntent != null) {
             startActivity(launchIntent)
         } else {
             Toast.makeText(this, "Shizuku アプリが見つかりません", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openWriteSettingsPermission() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                },
+            )
+        }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)) }
+                .onFailure {
+                    Toast.makeText(this, "「システム設定の変更」画面を開けませんでした", Toast.LENGTH_SHORT).show()
+                }
         }
     }
 

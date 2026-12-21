@@ -137,3 +137,35 @@ data class ShizukuStatus(
             else -> "UID $uid"
         }
 }
+
+@Serializable
+enum class WriteMethodMode(
+    val shortLabel: String,
+    val description: String,
+) {
+    AUTO(
+        shortLabel = "自動 (標準→Shizuku)",
+        description = "system領域は標準権限(WRITE_SETTINGS)を優先し、失敗時はShizukuへ自動フォールバック",
+    ),
+    SYSTEM_ONLY(
+        shortLabel = "標準権限のみ",
+        description = "WRITE_SETTINGS のみで system 領域を読み書き (Shizuku不要テスト用)",
+    ),
+    SHIZUKU_ONLY(
+        shortLabel = "Shizukuのみ",
+        description = "常に Shizuku UserService 経由で読み書き",
+    ),
+}
+
+enum class ExecutionBackend(val label: String) {
+    DIRECT_SYSTEM("標準権限(WRITE_SETTINGS)"),
+    SHIZUKU("Shizuku"),
+}
+
+data class ExecutionLogEntry(
+    val timestampEpochMs: Long,
+    val isError: Boolean,
+    val backendLabel: String,
+    val message: String,
+)
+

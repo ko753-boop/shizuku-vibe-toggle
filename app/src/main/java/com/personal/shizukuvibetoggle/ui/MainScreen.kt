@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SettingsApplications
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Vibration
@@ -74,12 +75,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personal.shizukuvibetoggle.domain.SettingsDiffEngine
 import com.personal.shizukuvibetoggle.model.DiffChangeType
+import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
 import com.personal.shizukuvibetoggle.model.OriginalValueBackup
 import com.personal.shizukuvibetoggle.model.ScheduleAction
 import com.personal.shizukuvibetoggle.model.SettingDiffEntry
 import com.personal.shizukuvibetoggle.model.SettingsNamespace
 import com.personal.shizukuvibetoggle.model.ShizukuStatus
 import com.personal.shizukuvibetoggle.model.SnapshotSettingEntry
+import com.personal.shizukuvibetoggle.model.WriteMethodMode
 import com.personal.shizukuvibetoggle.schedule.ScheduleTimeCalculator
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -90,6 +93,7 @@ fun MainScreen(
     onRefreshStatus: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
+    onOpenWriteSettingsPermission: () -> Unit,
     onOpenSoundSettings: () -> Unit,
     onRequestAddQuickTile: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
@@ -100,6 +104,7 @@ fun MainScreen(
     onShowAllSnapshotEntriesChange: (Boolean) -> Unit,
     onAdoptDiffEntry: (SettingDiffEntry) -> Unit,
     onAdoptSnapshotEntry: (SnapshotSettingEntry) -> Unit,
+    onWriteMethodModeChange: (WriteMethodMode) -> Unit,
     onEditNamespaceChange: (SettingsNamespace) -> Unit,
     onEditKeyChange: (String) -> Unit,
     onEditOnValueChange: (String) -> Unit,
@@ -111,6 +116,7 @@ fun MainScreen(
     onApplyExplicitMode: (Boolean) -> Unit,
     onRestoreOriginalBackup: () -> Unit,
     onCaptureManualBackup: () -> Unit,
+    onClearExecutionLogs: () -> Unit,
     onSetScheduleEnabled: (ScheduleAction, Boolean) -> Unit,
     onUpdateScheduleTime: (ScheduleAction, Int, Int) -> Unit,
     onConsumeSnackbar: () -> Unit,
@@ -134,7 +140,7 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "Shizuku連携・完全オフライン",
+                            text = "標準権限 / Shizuku 連携・完全オフライン",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -169,11 +175,13 @@ fun MainScreen(
                 }
             }
 
-            // Always-visible top Shizuku status bar card
+            // Always-visible top connection & permission status card
             ShizukuStatusCard(
                 status = uiState.shizukuStatus,
+                canWriteSystemSettings = uiState.canWriteSystemSettings,
                 onRequestPermission = onRequestShizukuPermission,
                 onOpenShizukuApp = onOpenShizukuApp,
+                onOpenWriteSettingsPermission = onOpenWriteSettingsPermission,
                 onRefresh = onRefreshStatus,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
@@ -182,7 +190,7 @@ fun MainScreen(
             uiState.originalBackup?.let { backup ->
                 OriginalBackupBanner(
                     backup = backup,
-                    enabled = !uiState.isBusy && uiState.shizukuStatus.isReady,
+                    enabled = uiState.canRestoreBackup,
                     onRestore = onRestoreOriginalBackup,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
@@ -219,6 +227,8 @@ fun MainScreen(
 
                 AppTab.TOGGLE -> ToggleTileTab(
                     uiState = uiState,
+                    onWriteMethodModeChange = onWriteMethodModeChange,
+                    onOpenWriteSettingsPermission = onOpenWriteSettingsPermission,
                     onEditNamespaceChange = onEditNamespaceChange,
                     onEditKeyChange = onEditKeyChange,
                     onEditOnValueChange = onEditOnValueChange,
@@ -230,6 +240,7 @@ fun MainScreen(
                     onApplyExplicitMode = onApplyExplicitMode,
                     onCaptureManualBackup = onCaptureManualBackup,
                     onRestoreOriginalBackup = onRestoreOriginalBackup,
+                    onClearExecutionLogs = onClearExecutionLogs,
                     onRequestAddQuickTile = onRequestAddQuickTile,
                 )
 
@@ -244,22 +255,26 @@ fun MainScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ShizukuStatusCard(
     status: ShizukuStatus,
+    canWriteSystemSettings: Boolean,
     onRequestPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
+    onOpenWriteSettingsPermission: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isAnyReady = status.isReady || canWriteSystemSettings
     val containerColor = when {
         status.isReady -> MaterialTheme.colorScheme.tertiaryContainer
-        status.isBinderAlive -> MaterialTheme.colorScheme.primaryContainer
+        canWriteSystemSettings || status.isBinderAlive -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.errorContainer
     }
     val contentColor = when {
         status.isReady -> MaterialTheme.colorScheme.onTertiaryContainer
-        status.isBinderAlive -> MaterialTheme.colorScheme.onPrimaryContainer
+        canWriteSystemSettings || status.isBinderAlive -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onErrorContainer
     }
 
@@ -284,12 +299,12 @@ private fun ShizukuStatusCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
-                        imageVector = if (status.isReady) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                        imageVector = if (isAnyReady) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                         contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
                     Text(
-                        text = "Shizuku 接続ステータス",
+                        text = "接続・権限ステータス",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
@@ -302,25 +317,29 @@ private fun ShizukuStatusCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 StatusPill(
-                    label = "状態",
+                    label = "Shizuku",
                     value = if (status.isBinderAlive) "実行中" else "未起動",
                 )
                 StatusPill(
-                    label = "権限",
+                    label = "Shizuku権限",
                     value = if (status.isPermissionGranted) "あり" else "なし",
+                )
+                StatusPill(
+                    label = "標準権限",
+                    value = if (canWriteSystemSettings) "許可済" else "未許可",
                 )
             }
 
-            if (!status.isBinderAlive) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!status.isBinderAlive) {
                     if (status.isShizukuInstalled) {
                         Button(
                             onClick = onOpenShizukuApp,
@@ -337,15 +356,26 @@ private fun ShizukuStatusCard(
                     ) {
                         Text("再確認")
                     }
+                } else if (!status.isPermissionGranted) {
+                    Button(
+                        onClick = onRequestPermission,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Security, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Shizuku 権限をリクエスト")
+                    }
                 }
-            } else if (!status.isPermissionGranted) {
-                Button(
-                    onClick = onRequestPermission,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.Security, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("ワンタップで Shizuku 権限をリクエスト")
+
+                if (!canWriteSystemSettings) {
+                    FilledTonalButton(
+                        onClick = onOpenWriteSettingsPermission,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.SettingsApplications, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("システム設定の変更を許可")
+                    }
                 }
             }
         }
@@ -459,7 +489,7 @@ private fun DiffScanTab(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "①1回目スキャン → ②端末の「音とバイブ」でシステムバイブをON→OFF(または強度変更) → ③2回目スキャン で変化した内部キーだけを特定できます。",
+                        text = "①1回目スキャン → ②端末の「音とバイブ」でシステムバイブをON→OFF(または強度変更) → ③2回目スキャン で変化した内部キーだけを特定できます（差分スキャンは Shizuku を使用します）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -774,9 +804,12 @@ private fun SnapshotEntryCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ToggleTileTab(
     uiState: MainUiState,
+    onWriteMethodModeChange: (WriteMethodMode) -> Unit,
+    onOpenWriteSettingsPermission: () -> Unit,
     onEditNamespaceChange: (SettingsNamespace) -> Unit,
     onEditKeyChange: (String) -> Unit,
     onEditOnValueChange: (String) -> Unit,
@@ -788,9 +821,11 @@ private fun ToggleTileTab(
     onApplyExplicitMode: (Boolean) -> Unit,
     onCaptureManualBackup: () -> Unit,
     onRestoreOriginalBackup: () -> Unit,
+    onClearExecutionLogs: () -> Unit,
     onRequestAddQuickTile: () -> Unit,
 ) {
-    val canOperate = uiState.shizukuStatus.isReady && !uiState.isBusy && uiState.savedTarget.isConfigured()
+    val canOperate = uiState.canOperateSavedTarget
+    val canRead = uiState.canReadSavedTarget
     val isCurrentlyOn = uiState.savedTarget.isCurrentlyOn(uiState.currentLiveValue)
 
     LazyColumn(
@@ -798,6 +833,59 @@ private fun ToggleTileTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Write method mode & WRITE_SETTINGS permission card
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "書込方式 (system領域の直接書換 / Shizuku)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        WriteMethodMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = uiState.writeMethodMode == mode,
+                                onClick = { onWriteMethodModeChange(mode) },
+                                label = { Text(mode.shortLabel) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = uiState.writeMethodMode.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    if (!uiState.canWriteSystemSettings && uiState.writeMethodMode != WriteMethodMode.SHIZUKU_ONLY) {
+                        OutlinedButton(
+                            onClick = onOpenWriteSettingsPermission,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.SettingsApplications, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("「システム設定の変更 (WRITE_SETTINGS)」を開く")
+                        }
+                    } else if (uiState.canWriteSystemSettings) {
+                        Text(
+                            text = "✓ 標準権限 (WRITE_SETTINGS) 許可済み — system領域キーは Shizuku なしでも切替テスト可能です。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+
         // 1-tap toggle test card
         item {
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -823,7 +911,7 @@ private fun ToggleTileTab(
                         }
                         IconButton(
                             onClick = onRefreshCurrentValue,
-                            enabled = canOperate,
+                            enabled = canRead,
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "現在値を再読込")
                         }
@@ -870,6 +958,25 @@ private fun ToggleTileTab(
                             }
                         }
 
+                        if (!canOperate && !uiState.isBusy) {
+                            Text(
+                                text = when (uiState.writeMethodMode) {
+                                    WriteMethodMode.SYSTEM_ONLY ->
+                                        if (uiState.savedTarget.namespace != SettingsNamespace.SYSTEM) {
+                                            "※「標準権限のみ」は system 領域専用です。書込方式を「自動」または「Shizukuのみ」に変更してください。"
+                                        } else {
+                                            "※「システム設定の変更 (WRITE_SETTINGS)」を許可すると切替できます。"
+                                        }
+                                    WriteMethodMode.SHIZUKU_ONLY ->
+                                        "※ Shizuku を起動・許可すると切替できます。"
+                                    WriteMethodMode.AUTO ->
+                                        "※ 標準権限 (WRITE_SETTINGS) または Shizuku 権限を許可すると切替できます。"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
                         Button(
                             onClick = onToggleSavedTarget,
                             enabled = canOperate,
@@ -913,7 +1020,7 @@ private fun ToggleTileTab(
                         ) {
                             OutlinedButton(
                                 onClick = onCaptureManualBackup,
-                                enabled = canOperate,
+                                enabled = canRead,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.History, null, modifier = Modifier.size(16.dp))
@@ -922,7 +1029,7 @@ private fun ToggleTileTab(
                             }
                             OutlinedButton(
                                 onClick = onRestoreOriginalBackup,
-                                enabled = uiState.shizukuStatus.isReady && !uiState.isBusy && uiState.originalBackup != null,
+                                enabled = uiState.canRestoreBackup,
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     contentColor = MaterialTheme.colorScheme.error,
@@ -935,6 +1042,16 @@ private fun ToggleTileTab(
                         }
                     }
                 }
+            }
+        }
+
+        // Execution & error diagnostic log card
+        if (uiState.executionLogs.isNotEmpty()) {
+            item {
+                ExecutionLogCard(
+                    logs = uiState.executionLogs,
+                    onClear = onClearExecutionLogs,
+                )
             }
         }
 
@@ -966,7 +1083,7 @@ private fun ToggleTileTab(
                         onValueChange = onEditKeyChange,
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        label = { Text("設定キー名 (例: haptic_feedback_enabled)") },
+                        label = { Text("設定キー名 (例: VIB_FEEDBACK_MAGNITUDE)") },
                     )
 
                     Row(
@@ -1016,7 +1133,7 @@ private fun ToggleTileTab(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます。初回変更時は自動で元の値をバックアップします。",
+                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます。選択中の書込方式（標準権限 / Shizuku）がタイルにも反映されます。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1037,6 +1154,58 @@ private fun ToggleTileTab(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExecutionLogCard(
+    logs: List<ExecutionLogEntry>,
+    onClear: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "実行・エラー詳細ログ (${logs.size}件)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                TextButton(
+                    onClick = onClear,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("クリア")
+                }
+            }
+
+            logs.take(5).forEach { entry ->
+                val time = ScheduleTimeCalculator.formatEpochDateTime(entry.timestampEpochMs)
+                val prefix = if (entry.isError) "ERR" else "OK"
+                val textColor = if (entry.isError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = "[$time][$prefix][${entry.backendLabel}] ${entry.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = textColor,
+                )
             }
         }
     }
@@ -1069,7 +1238,7 @@ private fun ScheduleTab(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "24時間常駐サービスは使わず、Android標準の AlarmManager で指定時刻に1回だけ設定値を書き込みます。実行後は自動でOFF(解除)に戻ります。",
+                        text = "24時間常駐サービスは使わず、Android標準の AlarmManager で指定時刻に1回だけ設定値を書き込みます。現在の書込方式（${uiState.writeMethodMode.shortLabel}）が使われます。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1171,7 +1340,7 @@ private fun ScheduleTab(
 
         item {
             Text(
-                text = "注意: 非Root環境では端末を再起動するとShizukuも停止するため、再起動後はShizukuを手動で再起動してください。",
+                text = "注意: 標準権限 (WRITE_SETTINGS) で書き換えできる場合は端末再起動後も Shizuku なしで動作します。Shizuku 経由のみの場合は再起動後に Shizuku の再起動が必要です。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),

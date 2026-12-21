@@ -71,6 +71,18 @@ class VibePrefsStore(
         }
     }
 
+    fun getWriteMethodMode(): com.personal.shizukuvibetoggle.model.WriteMethodMode {
+        val raw = prefs.getString(KEY_WRITE_METHOD_MODE, null)
+            ?: return com.personal.shizukuvibetoggle.model.WriteMethodMode.AUTO
+        return runCatching {
+            com.personal.shizukuvibetoggle.model.WriteMethodMode.valueOf(raw)
+        }.getOrDefault(com.personal.shizukuvibetoggle.model.WriteMethodMode.AUTO)
+    }
+
+    fun saveWriteMethodMode(mode: com.personal.shizukuvibetoggle.model.WriteMethodMode) {
+        prefs.edit().putString(KEY_WRITE_METHOD_MODE, mode.name).apply()
+    }
+
     fun loadSnapshot(slot: Int): SettingsSnapshot? {
         val file = snapshotFile(slot)
         if (!file.exists()) return null
@@ -105,5 +117,6 @@ class VibePrefsStore(
         private const val KEY_ORIGINAL_BACKUP = "original_backup_json"
         private const val KEY_SCHEDULE_CONFIG = "schedule_config_json"
         private const val KEY_LAST_KNOWN_VALUE = "last_known_value"
+        private const val KEY_WRITE_METHOD_MODE = "write_method_mode"
     }
 }
