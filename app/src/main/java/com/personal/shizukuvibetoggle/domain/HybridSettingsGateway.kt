@@ -5,11 +5,11 @@ import com.personal.shizukuvibetoggle.model.SettingsNamespace
 import com.personal.shizukuvibetoggle.model.SettingsSnapshot
 import com.personal.shizukuvibetoggle.model.WriteMethodMode
 
-interface DirectSystemSettingsAccessor {
-    fun canWriteSystemSettings(): Boolean
-    fun getSystemValue(key: String): Result<String?>
-    fun putSystemValue(key: String, value: String): Result<Unit>
-    fun deleteSystemValue(key: String): Result<Unit>
+interface DirectSettingsAccessor {
+    fun hasWriteSecureSettings(): Boolean
+    fun getValue(namespace: SettingsNamespace, key: String): Result<String?>
+    fun putValue(namespace: SettingsNamespace, key: String, value: String): Result<Unit>
+    fun deleteValue(namespace: SettingsNamespace, key: String): Result<Unit>
 }
 
 data class GatewayExecutionTrace(
@@ -18,11 +18,11 @@ data class GatewayExecutionTrace(
 )
 
 /**
- * Routes settings operations between Android's direct WRITE_SETTINGS API (system namespace)
+ * Routes settings operations between Android direct APIs (WRITE_SECURE_SETTINGS)
  * and Shizuku UserService according to [WriteMethodMode], with safe automatic fallback.
  */
 class HybridSettingsGateway(
-    private val directAccessor: DirectSystemSettingsAccessor,
+    private val directAccessor: DirectSettingsAccessor,
     private val shizukuGateway: SettingsGateway,
     private val modeProvider: () -> WriteMethodMode,
 ) : SettingsGateway {
@@ -52,50 +52,37 @@ class HybridSettingsGateway(
         namespace: SettingsNamespace,
         key: String,
     ): Result<String?> {
-        val mode = modeProvider()
-        return when (mode) {
+        return when (modeProvider()) {
             WriteMethodMode.SHIZUKU_ONLY -> {
                 shizukuGateway.getValue(namespace, key).also {
                     if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
                 }
             }
 
-            WriteMethodMode.SYSTEM_ONLY -> {
-                if (namespace != SettingsNamespace.SYSTEM) {
-                    Result.failure(
-                        IllegalStateException("標準権限のみモードは system 領域のみ対応しています (指定=${namespace.cliName})"),
-                    )
-                } else {
-                    directAccessor.getSystemValue(key).also {
-                        if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
-                    }
+            WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY -> {
+                directAccessor.getValue(namespace, key).also {
+                    if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
                 }
             }
 
             WriteMethodMode.AUTO -> {
-                if (namespace == SettingsNamespace.SYSTEM) {
-                    val direct = directAccessor.getSystemValue(key)
-                    if (direct.isSuccess) {
-                        lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
-                        return direct
-                    }
-                    val directErr = direct.exceptionOrNull()
-                    val fallback = shizukuGateway.getValue(namespace, key)
-                    if (fallback.isSuccess) {
-                        lastTrace = GatewayExecutionTrace(
-                            backend = ExecutionBackend.SHIZUKU,
-                            fallbackNote = "標準読取失敗(${formatShortError(directErr)})→Shizuku",
-                        )
-                        fallback
-                    } else {
-                        Result.failure(
-                            combineErrors("標準読取", directErr, "Shizuku読取", fallback.exceptionOrNull()),
-                        )
-                    }
+                val direct = directAccessor.getValue(namespace, key)
+                if (direct.isSuccess) {
+                    lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
+                    return direct
+                }
+                val directErr = direct.exceptionOrNull()
+                val fallback = shizukuGateway.getValue(namespace, key)
+                if (fallback.isSuccess) {
+                    lastTrace = GatewayExecutionTrace(
+                        backend = ExecutionBackend.SHIZUKU,
+                        fallbackNote = "直接読取失敗(${formatShortError(directErr)})→Shizuku",
+                    )
+                    fallback
                 } else {
-                    shizukuGateway.getValue(namespace, key).also {
-                        if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
-                    }
+                    Result.failure(
+                        combineErrors("直接読取", directErr, "Shizuku読取", fallback.exceptionOrNull()),
+                    )
                 }
             }
         }
@@ -106,55 +93,42 @@ class HybridSettingsGateway(
         key: String,
         value: String,
     ): Result<Unit> {
-        val mode = modeProvider()
-        return when (mode) {
+        return when (modeProvider()) {
             WriteMethodMode.SHIZUKU_ONLY -> {
                 shizukuGateway.putValue(namespace, key, value).also {
                     if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
                 }
             }
 
-            WriteMethodMode.SYSTEM_ONLY -> {
-                if (namespace != SettingsNamespace.SYSTEM) {
-                    Result.failure(
-                        IllegalStateException("標準権限のみモードは system 領域のみ対応しています (指定=${namespace.cliName})"),
-                    )
-                } else {
-                    directAccessor.putSystemValue(key, value).also {
-                        if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
-                    }
+            WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY -> {
+                directAccessor.putValue(namespace, key, value).also {
+                    if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
                 }
             }
 
             WriteMethodMode.AUTO -> {
-                if (namespace != SettingsNamespace.SYSTEM) {
-                    return shizukuGateway.putValue(namespace, key, value).also {
-                        if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
-                    }
-                }
-
-                if (!directAccessor.canWriteSystemSettings()) {
+                if (!directAccessor.hasWriteSecureSettings()) {
                     val fallback = shizukuGateway.putValue(namespace, key, value)
                     return if (fallback.isSuccess) {
                         lastTrace = GatewayExecutionTrace(
                             backend = ExecutionBackend.SHIZUKU,
-                            fallbackNote = "WRITE_SETTINGS未許可のためShizuku使用",
+                            fallbackNote = "WRITE_SECURE_SETTINGS未許可のためShizuku使用",
                         )
                         fallback
                     } else {
                         val shizukuErr = fallback.exceptionOrNull()
                         Result.failure(
                             IllegalStateException(
-                                "WRITE_SETTINGS 未許可、かつ Shizuku 書込失敗: ${formatShortError(shizukuErr)}",
+                                "WRITE_SECURE_SETTINGS 未許可、かつ Shizuku 書込失敗: ${formatShortError(shizukuErr)}",
                                 shizukuErr,
                             ),
                         )
                     }
                 }
 
-                val direct = directAccessor.putSystemValue(key, value)
+                val direct = directAccessor.putValue(namespace, key, value)
                 if (direct.isSuccess) {
-                    lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
+                    lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
                     return direct
                 }
 
@@ -163,12 +137,12 @@ class HybridSettingsGateway(
                 if (fallback.isSuccess) {
                     lastTrace = GatewayExecutionTrace(
                         backend = ExecutionBackend.SHIZUKU,
-                        fallbackNote = "標準権限不可(${formatShortError(directErr)})→Shizukuへフォールバック",
+                        fallbackNote = "直接書込失敗(${formatShortError(directErr)})→Shizukuへフォールバック",
                     )
                     fallback
                 } else {
                     Result.failure(
-                        combineErrors("標準権限書込", directErr, "Shizuku書込", fallback.exceptionOrNull()),
+                        combineErrors("直接書込", directErr, "Shizuku書込", fallback.exceptionOrNull()),
                     )
                 }
             }
@@ -179,31 +153,24 @@ class HybridSettingsGateway(
         namespace: SettingsNamespace,
         key: String,
     ): Result<Unit> {
-        val mode = modeProvider()
-        return when (mode) {
+        return when (modeProvider()) {
             WriteMethodMode.SHIZUKU_ONLY -> {
                 shizukuGateway.deleteValue(namespace, key).also {
                     if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
                 }
             }
 
-            WriteMethodMode.SYSTEM_ONLY -> {
-                if (namespace != SettingsNamespace.SYSTEM) {
-                    Result.failure(
-                        IllegalStateException("標準権限のみモードは system 領域のみ対応しています (指定=${namespace.cliName})"),
-                    )
-                } else {
-                    directAccessor.deleteSystemValue(key).also {
-                        if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
-                    }
+            WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY -> {
+                directAccessor.deleteValue(namespace, key).also {
+                    if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
                 }
             }
 
             WriteMethodMode.AUTO -> {
-                if (namespace == SettingsNamespace.SYSTEM && directAccessor.canWriteSystemSettings()) {
-                    val direct = directAccessor.deleteSystemValue(key)
+                if (directAccessor.hasWriteSecureSettings()) {
+                    val direct = directAccessor.deleteValue(namespace, key)
                     if (direct.isSuccess) {
-                        lastTrace = GatewayExecutionTrace(ExecutionBackend.DIRECT_SYSTEM)
+                        lastTrace = GatewayExecutionTrace(ExecutionBackend.WRITE_SECURE_SETTINGS)
                         return direct
                     }
                     val directErr = direct.exceptionOrNull()
@@ -211,14 +178,15 @@ class HybridSettingsGateway(
                     if (fallback.isSuccess) {
                         lastTrace = GatewayExecutionTrace(
                             backend = ExecutionBackend.SHIZUKU,
-                            fallbackNote = "標準権限削除不可(${formatShortError(directErr)})→Shizukuへフォールバック",
+                            fallbackNote = "直接削除失敗(${formatShortError(directErr)})→Shizukuへフォールバック",
                         )
                         return fallback
                     }
                     return Result.failure(
-                        combineErrors("標準権限削除", directErr, "Shizuku削除", fallback.exceptionOrNull()),
+                        combineErrors("直接削除", directErr, "Shizuku削除", fallback.exceptionOrNull()),
                     )
                 }
+
                 shizukuGateway.deleteValue(namespace, key).also {
                     if (it.isSuccess) lastTrace = GatewayExecutionTrace(ExecutionBackend.SHIZUKU)
                 }

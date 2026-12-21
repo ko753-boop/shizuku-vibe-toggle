@@ -1,6 +1,5 @@
 package com.personal.shizukuvibetoggle.ui
 
-import android.app.TimePickerDialog
 import android.os.Build
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,17 +22,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.SettingsApplications
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Vibration
@@ -65,19 +66,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personal.shizukuvibetoggle.domain.SettingsDiffEngine
+import com.personal.shizukuvibetoggle.model.AutomationRule
 import com.personal.shizukuvibetoggle.model.DiffChangeType
 import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
 import com.personal.shizukuvibetoggle.model.OriginalValueBackup
-import com.personal.shizukuvibetoggle.model.ScheduleAction
 import com.personal.shizukuvibetoggle.model.SettingDiffEntry
 import com.personal.shizukuvibetoggle.model.SettingsNamespace
 import com.personal.shizukuvibetoggle.model.ShizukuStatus
@@ -93,7 +96,10 @@ fun MainScreen(
     onRefreshStatus: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
-    onOpenWriteSettingsPermission: () -> Unit,
+    onGrantWriteSecureSettingsViaShizuku: () -> Unit,
+    onRunDirectWriteVerification: () -> Unit,
+    onRequestLocationPermission: () -> Unit,
+    onProbeCurrentSsid: () -> String?,
     onOpenSoundSettings: () -> Unit,
     onRequestAddQuickTile: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
@@ -117,8 +123,9 @@ fun MainScreen(
     onRestoreOriginalBackup: () -> Unit,
     onCaptureManualBackup: () -> Unit,
     onClearExecutionLogs: () -> Unit,
-    onSetScheduleEnabled: (ScheduleAction, Boolean) -> Unit,
-    onUpdateScheduleTime: (ScheduleAction, Int, Int) -> Unit,
+    onUpsertAutomationRule: (AutomationRule) -> Unit,
+    onSetAutomationRuleEnabled: (String, Boolean) -> Unit,
+    onDeleteAutomationRule: (String) -> Unit,
     onConsumeSnackbar: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -140,7 +147,7 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "標準権限 / Shizuku 連携・完全オフライン",
+                            text = "WRITE_SECURE_SETTINGS / Shizuku・完全オフライン",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -176,12 +183,13 @@ fun MainScreen(
             }
 
             // Always-visible top connection & permission status card
-            ShizukuStatusCard(
+            ConnectionStatusCard(
                 status = uiState.shizukuStatus,
-                canWriteSystemSettings = uiState.canWriteSystemSettings,
+                hasWriteSecureSettings = uiState.hasWriteSecureSettings,
+                isBusy = uiState.isBusy,
                 onRequestPermission = onRequestShizukuPermission,
                 onOpenShizukuApp = onOpenShizukuApp,
-                onOpenWriteSettingsPermission = onOpenWriteSettingsPermission,
+                onGrantWriteSecureSettings = onGrantWriteSecureSettingsViaShizuku,
                 onRefresh = onRefreshStatus,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
@@ -228,7 +236,8 @@ fun MainScreen(
                 AppTab.TOGGLE -> ToggleTileTab(
                     uiState = uiState,
                     onWriteMethodModeChange = onWriteMethodModeChange,
-                    onOpenWriteSettingsPermission = onOpenWriteSettingsPermission,
+                    onGrantWriteSecureSettings = onGrantWriteSecureSettingsViaShizuku,
+                    onRunDirectWriteVerification = onRunDirectWriteVerification,
                     onEditNamespaceChange = onEditNamespaceChange,
                     onEditKeyChange = onEditKeyChange,
                     onEditOnValueChange = onEditOnValueChange,
@@ -244,11 +253,15 @@ fun MainScreen(
                     onRequestAddQuickTile = onRequestAddQuickTile,
                 )
 
-                AppTab.SCHEDULE -> ScheduleTab(
+                AppTab.SCHEDULE -> AutomationRulesTab(
                     uiState = uiState,
-                    onSetScheduleEnabled = onSetScheduleEnabled,
-                    onUpdateScheduleTime = onUpdateScheduleTime,
                     onOpenExactAlarmSettings = onOpenExactAlarmSettings,
+                    onRequestLocationPermission = onRequestLocationPermission,
+                    onProbeCurrentSsid = onProbeCurrentSsid,
+                    onUpsertRule = onUpsertAutomationRule,
+                    onSetRuleEnabled = onSetAutomationRuleEnabled,
+                    onDeleteRule = onDeleteAutomationRule,
+                    onClearExecutionLogs = onClearExecutionLogs,
                 )
             }
         }
@@ -257,24 +270,25 @@ fun MainScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ShizukuStatusCard(
+private fun ConnectionStatusCard(
     status: ShizukuStatus,
-    canWriteSystemSettings: Boolean,
+    hasWriteSecureSettings: Boolean,
+    isBusy: Boolean,
     onRequestPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
-    onOpenWriteSettingsPermission: () -> Unit,
+    onGrantWriteSecureSettings: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isAnyReady = status.isReady || canWriteSystemSettings
+    val isAnyReady = hasWriteSecureSettings || status.isReady
     val containerColor = when {
-        status.isReady -> MaterialTheme.colorScheme.tertiaryContainer
-        canWriteSystemSettings || status.isBinderAlive -> MaterialTheme.colorScheme.primaryContainer
+        hasWriteSecureSettings || status.isReady -> MaterialTheme.colorScheme.tertiaryContainer
+        status.isBinderAlive -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.errorContainer
     }
     val contentColor = when {
-        status.isReady -> MaterialTheme.colorScheme.onTertiaryContainer
-        canWriteSystemSettings || status.isBinderAlive -> MaterialTheme.colorScheme.onPrimaryContainer
+        hasWriteSecureSettings || status.isReady -> MaterialTheme.colorScheme.onTertiaryContainer
+        status.isBinderAlive -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onErrorContainer
     }
 
@@ -330,8 +344,8 @@ private fun ShizukuStatusCard(
                     value = if (status.isPermissionGranted) "あり" else "なし",
                 )
                 StatusPill(
-                    label = "標準権限",
-                    value = if (canWriteSystemSettings) "許可済" else "未許可",
+                    label = "WRITE_SECURE_SETTINGS",
+                    value = if (hasWriteSecureSettings) "許可済" else "未許可",
                 )
             }
 
@@ -367,14 +381,15 @@ private fun ShizukuStatusCard(
                     }
                 }
 
-                if (!canWriteSystemSettings) {
-                    FilledTonalButton(
-                        onClick = onOpenWriteSettingsPermission,
+                if (status.isReady && !hasWriteSecureSettings) {
+                    Button(
+                        onClick = onGrantWriteSecureSettings,
+                        enabled = !isBusy,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Icon(Icons.Rounded.SettingsApplications, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.AdminPanelSettings, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("システム設定の変更を許可")
+                        Text("Shizukuで WRITE_SECURE_SETTINGS を自分に付与")
                     }
                 }
             }
@@ -809,7 +824,8 @@ private fun SnapshotEntryCard(
 private fun ToggleTileTab(
     uiState: MainUiState,
     onWriteMethodModeChange: (WriteMethodMode) -> Unit,
-    onOpenWriteSettingsPermission: () -> Unit,
+    onGrantWriteSecureSettings: () -> Unit,
+    onRunDirectWriteVerification: () -> Unit,
     onEditNamespaceChange: (SettingsNamespace) -> Unit,
     onEditKeyChange: (String) -> Unit,
     onEditOnValueChange: (String) -> Unit,
@@ -833,7 +849,7 @@ private fun ToggleTileTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Write method mode & WRITE_SETTINGS permission card
+        // Write method mode & WRITE_SECURE_SETTINGS self-grant card
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -841,7 +857,7 @@ private fun ToggleTileTab(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "書込方式 (system領域の直接書換 / Shizuku)",
+                        text = "書込方式 (WRITE_SECURE_SETTINGS / Shizuku)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
@@ -865,22 +881,61 @@ private fun ToggleTileTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    if (!uiState.canWriteSystemSettings && uiState.writeMethodMode != WriteMethodMode.SHIZUKU_ONLY) {
-                        OutlinedButton(
-                            onClick = onOpenWriteSettingsPermission,
+                    if (uiState.shizukuStatus.isReady) {
+                        Button(
+                            onClick = onGrantWriteSecureSettings,
+                            enabled = !uiState.isBusy,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Rounded.SettingsApplications, null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.AdminPanelSettings, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("「システム設定の変更 (WRITE_SETTINGS)」を開く")
+                            Text(
+                                if (uiState.hasWriteSecureSettings) {
+                                    "WRITE_SECURE_SETTINGS 再付与 & 直接書込テスト"
+                                } else {
+                                    "Shizukuで WRITE_SECURE_SETTINGS を自分に付与"
+                                },
+                            )
                         }
-                    } else if (uiState.canWriteSystemSettings) {
+                    }
+
+                    if (uiState.hasWriteSecureSettings) {
+                        FilledTonalButton(
+                            onClick = onRunDirectWriteVerification,
+                            enabled = !uiState.isBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("WRITE_SECURE_SETTINGS 直接書込テスト (Shizuku不要)")
+                        }
                         Text(
-                            text = "✓ 標準権限 (WRITE_SETTINGS) 許可済み — system領域キーは Shizuku なしでも切替テスト可能です。",
+                            text = "✓ WRITE_SECURE_SETTINGS 許可済み — 手動切替・クイック設定タイル・自動切替は Shizuku 未起動でも動作します。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary,
                             fontWeight = FontWeight.Medium,
                         )
+                    } else if (!uiState.shizukuStatus.isReady) {
+                        Text(
+                            text = "※ WRITE_SECURE_SETTINGS を付与するには、Shizuku を1回起動して上のボタンから付与するか、PC から adb shell pm grant を実行してください。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    uiState.selfGrantTestSummary?.let { summary ->
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -961,16 +1016,12 @@ private fun ToggleTileTab(
                         if (!canOperate && !uiState.isBusy) {
                             Text(
                                 text = when (uiState.writeMethodMode) {
-                                    WriteMethodMode.SYSTEM_ONLY ->
-                                        if (uiState.savedTarget.namespace != SettingsNamespace.SYSTEM) {
-                                            "※「標準権限のみ」は system 領域専用です。書込方式を「自動」または「Shizukuのみ」に変更してください。"
-                                        } else {
-                                            "※「システム設定の変更 (WRITE_SETTINGS)」を許可すると切替できます。"
-                                        }
+                                    WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY ->
+                                        "※ WRITE_SECURE_SETTINGS が未許可です。Shizukuで付与するか、書込方式を「自動 / Shizukuのみ」へ切り替えてください。"
                                     WriteMethodMode.SHIZUKU_ONLY ->
                                         "※ Shizuku を起動・許可すると切替できます。"
                                     WriteMethodMode.AUTO ->
-                                        "※ 標準権限 (WRITE_SETTINGS) または Shizuku 権限を許可すると切替できます。"
+                                        "※ WRITE_SECURE_SETTINGS または Shizuku 権限を許可すると切替できます。"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
@@ -1133,7 +1184,7 @@ private fun ToggleTileTab(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます。選択中の書込方式（標準権限 / Shizuku）がタイルにも反映されます。",
+                        text = "保存済みのキーを通知パネルのクイック設定タイル「システムバイブ」から1タップで ON/OFF 切替できます。WRITE_SECURE_SETTINGS 許可時は Shizuku 未起動でも動作します。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1159,10 +1210,254 @@ private fun ToggleTileTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutomationRulesTab(
+    uiState: MainUiState,
+    onOpenExactAlarmSettings: () -> Unit,
+    onRequestLocationPermission: () -> Unit,
+    onProbeCurrentSsid: () -> String?,
+    onUpsertRule: (AutomationRule) -> Unit,
+    onSetRuleEnabled: (String, Boolean) -> Unit,
+    onDeleteRule: (String) -> Unit,
+    onClearExecutionLogs: () -> Unit,
+) {
+    var showEditor by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<AutomationRule?>(null) }
+
+    if (showEditor) {
+        RuleEditorDialog(
+            initialRule = editingRule,
+            hasLocationPermission = uiState.hasLocationPermission,
+            onRequestLocationPermission = onRequestLocationPermission,
+            onProbeCurrentSsid = onProbeCurrentSsid,
+            onDismiss = { showEditor = false },
+            onSave = { saved ->
+                onUpsertRule(saved)
+                showEditor = false
+            },
+        )
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "複数ルール自動切替（ガード条件対応）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "24時間常駐サービスは使わず、AlarmManager のイベント起動のみで複数ルール（曜日リピート・充電/Wi-Fi/SSID/画面消灯/静止ガード条件付き）を実行します。端末再起動後も自動で再予約されます。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Button(
+                        onClick = {
+                            editingRule = null
+                            showEditor = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("新しいルールを追加")
+                    }
+
+                    if (!uiState.savedTarget.isConfigured()) {
+                        Text(
+                            text = "※ ON値/OFF値ルールを実行するには、先に「切替・タイル」タブで対象キーを保存してください。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (!uiState.canScheduleExactAlarms && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        OutlinedButton(
+                            onClick = onOpenExactAlarmSettings,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("正確なアラーム権限を許可する（推奨）")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (uiState.automationRules.isEmpty()) {
+            item {
+                EmptyHintCard(
+                    title = "自動化ルールはまだありません",
+                    body = "「新しいルールを追加」から、就寝時バイブOFF（毎日 23:00・充電中のみ・画面消灯中のみ等）や起床時バイブON などの複数ルールを作成できます。",
+                )
+            }
+        } else {
+            items(
+                items = uiState.automationRules,
+                key = { it.id },
+            ) { rule ->
+                AutomationRuleCard(
+                    rule = rule,
+                    onToggleEnabled = { enabled -> onSetRuleEnabled(rule.id, enabled) },
+                    onEdit = {
+                        editingRule = rule
+                        showEditor = true
+                    },
+                    onDelete = { onDeleteRule(rule.id) },
+                )
+            }
+        }
+
+        if (uiState.executionLogs.isNotEmpty()) {
+            item {
+                ExecutionLogCard(
+                    logs = uiState.executionLogs,
+                    onClear = onClearExecutionLogs,
+                    title = "実行・スキップ・エラーログ",
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutomationRuleCard(
+    rule: AutomationRule,
+    onToggleEnabled: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val guardTags = rule.guard.summaryLabels()
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = ScheduleTimeCalculator.formatHourMinute(rule.hour, rule.minute),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = rule.action.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${rule.displayName()} ・ ${rule.repeatSummary()}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                Switch(
+                    checked = rule.enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+            }
+
+            if (guardTags.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    guardTags.forEach { tag ->
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = tag,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = "ガード条件: なし（時刻どおり実行）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            val nextText = if (rule.enabled && rule.nextTriggerAtEpochMs != null) {
+                "次回予約: ${ScheduleTimeCalculator.formatEpochDateTimeWithDay(rule.nextTriggerAtEpochMs)}"
+            } else {
+                "無効"
+            }
+            Text(
+                text = nextText,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (rule.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (rule.enabled) FontWeight.Bold else FontWeight.Normal,
+            )
+
+            rule.lastRunSummary?.let { summary ->
+                Text(
+                    text = "前回: $summary",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = onEdit) {
+                    Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("編集")
+                }
+                TextButton(
+                    onClick = onDelete,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("削除")
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ExecutionLogCard(
     logs: List<ExecutionLogEntry>,
     onClear: () -> Unit,
+    title: String = "実行・エラー詳細ログ",
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1180,7 +1475,7 @@ private fun ExecutionLogCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "実行・エラー詳細ログ (${logs.size}件)",
+                    text = "$title (${logs.size}件)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
@@ -1192,7 +1487,7 @@ private fun ExecutionLogCard(
                 }
             }
 
-            logs.take(5).forEach { entry ->
+            logs.take(8).forEach { entry ->
                 val time = ScheduleTimeCalculator.formatEpochDateTime(entry.timestampEpochMs)
                 val prefix = if (entry.isError) "ERR" else "OK"
                 val textColor = if (entry.isError) {
@@ -1205,214 +1500,6 @@ private fun ExecutionLogCard(
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     color = textColor,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScheduleTab(
-    uiState: MainUiState,
-    onSetScheduleEnabled: (ScheduleAction, Boolean) -> Unit,
-    onUpdateScheduleTime: (ScheduleAction, Int, Int) -> Unit,
-    onOpenExactAlarmSettings: () -> Unit,
-) {
-    val context = LocalContext.current
-    val schedule = uiState.scheduleConfig
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "夜間などの自動切替（単発 AlarmManager 予約）",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "24時間常駐サービスは使わず、Android標準の AlarmManager で指定時刻に1回だけ設定値を書き込みます。現在の書込方式（${uiState.writeMethodMode.shortLabel}）が使われます。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (!uiState.savedTarget.isConfigured()) {
-                        Text(
-                            text = "※ 先に「切替・タイル」タブで対象キーとON/OFF値を保存してください。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                    if (!uiState.canScheduleExactAlarms && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        OutlinedButton(
-                            onClick = onOpenExactAlarmSettings,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("正確なアラーム権限を許可する（推奨）")
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            ScheduleSlotCard(
-                title = "OFF 値を書き込む予約（夜間など）",
-                description = if (uiState.savedTarget.isConfigured()) {
-                    "書き込む値: ${uiState.savedTarget.offValue} (${uiState.savedTarget.namespace.cliName}/${uiState.savedTarget.key})"
-                } else {
-                    "キー未設定"
-                },
-                enabled = schedule.offEnabled,
-                hour = schedule.offHour,
-                minute = schedule.offMinute,
-                triggerAtEpochMs = schedule.offTriggerAtEpochMs,
-                onToggle = { onSetScheduleEnabled(ScheduleAction.APPLY_OFF, it) },
-                onPickTime = {
-                    TimePickerDialog(
-                        context,
-                        { _, h, m -> onUpdateScheduleTime(ScheduleAction.APPLY_OFF, h, m) },
-                        schedule.offHour,
-                        schedule.offMinute,
-                        true,
-                    ).show()
-                },
-            )
-        }
-
-        item {
-            ScheduleSlotCard(
-                title = "ON 値を戻す予約（朝など）",
-                description = if (uiState.savedTarget.isConfigured()) {
-                    "戻す値: ${uiState.savedTarget.onValue} (${uiState.savedTarget.namespace.cliName}/${uiState.savedTarget.key})"
-                } else {
-                    "キー未設定"
-                },
-                enabled = schedule.onEnabled,
-                hour = schedule.onHour,
-                minute = schedule.onMinute,
-                triggerAtEpochMs = schedule.onTriggerAtEpochMs,
-                onToggle = { onSetScheduleEnabled(ScheduleAction.APPLY_ON, it) },
-                onPickTime = {
-                    TimePickerDialog(
-                        context,
-                        { _, h, m -> onUpdateScheduleTime(ScheduleAction.APPLY_ON, h, m) },
-                        schedule.onHour,
-                        schedule.onMinute,
-                        true,
-                    ).show()
-                },
-            )
-        }
-
-        schedule.lastExecutionSummary?.let { summary ->
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = "直近の自動切替ログ",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                text = "注意: 標準権限 (WRITE_SETTINGS) で書き換えできる場合は端末再起動後も Shizuku なしで動作します。Shizuku 経由のみの場合は再起動後に Shizuku の再起動が必要です。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ScheduleSlotCard(
-    title: String,
-    description: String,
-    enabled: Boolean,
-    hour: Int,
-    minute: Int,
-    triggerAtEpochMs: Long?,
-    onToggle: (Boolean) -> Unit,
-    onPickTime: () -> Unit,
-) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = description,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = enabled,
-                    onCheckedChange = onToggle,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(onClick = onPickTime) {
-                    Icon(Icons.Rounded.AccessTime, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = ScheduleTimeCalculator.formatHourMinute(hour, minute),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-
-                val statusText = if (enabled && triggerAtEpochMs != null) {
-                    "予約済: ${ScheduleTimeCalculator.formatEpochDateTime(triggerAtEpochMs)}"
-                } else {
-                    "未予約"
-                }
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
                 )
             }
         }

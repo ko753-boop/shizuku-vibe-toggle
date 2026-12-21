@@ -175,6 +175,17 @@ class ShizukuSettingsGateway(
         Unit
     }
 
+    suspend fun grantWriteSecureSettings(): Result<String> =
+        executeWithRetry("pm grant WRITE_SECURE_SETTINGS") { service ->
+            unwrapResponse(
+                service.grantPermission(
+                    appContext.packageName,
+                    android.Manifest.permission.WRITE_SECURE_SETTINGS,
+                ),
+                "pm grant ${appContext.packageName} android.permission.WRITE_SECURE_SETTINGS",
+            ).trim()
+        }
+
     private suspend fun <T> executeWithRetry(
         operationLabel: String,
         block: (ISettingsShellService) -> T,

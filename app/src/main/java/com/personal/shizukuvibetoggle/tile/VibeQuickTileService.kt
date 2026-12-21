@@ -8,7 +8,7 @@ import com.personal.shizukuvibetoggle.data.AndroidSystemSettingsAccessor
 import com.personal.shizukuvibetoggle.data.VibePrefsStore
 import com.personal.shizukuvibetoggle.domain.HybridSettingsGateway
 import com.personal.shizukuvibetoggle.domain.SafeSettingsController
-import com.personal.shizukuvibetoggle.model.SettingsNamespace
+import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
 import com.personal.shizukuvibetoggle.model.TargetSettingConfig
 import com.personal.shizukuvibetoggle.model.WriteMethodMode
 import com.personal.shizukuvibetoggle.shizuku.ShizukuSettingsGateway
@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Quick Settings Tile providing 1-tap toggle for the saved system vibration key.
- * Supports direct WRITE_SETTINGS (no Shizuku required when permitted) and Shizuku fallback.
+ * Works completely without Shizuku when WRITE_SECURE_SETTINGS is granted,
+ * and falls back to Shizuku according to WriteMethodMode.
  */
 class VibeQuickTileService : TileService() {
 
@@ -61,6 +62,14 @@ class VibeQuickTileService : TileService() {
                 result.fold(
                     onSuccess = { outcome ->
                         store.saveLastKnownValue(outcome.appliedValue)
+                        store.appendExecutionLog(
+                            ExecutionLogEntry(
+                                timestampEpochMs = System.currentTimeMillis(),
+                                isError = false,
+                                backendLabel = "タイル:${outcome.backendSummary ?: "-"}",
+                                message = outcome.message,
+                            ),
+                        )
                         val isOn = outcome.appliedAsOn == true
                         applyTileVisual(
                             state = if (isOn) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
@@ -68,6 +77,14 @@ class VibeQuickTileService : TileService() {
                         )
                     },
                     onFailure = { error ->
+                        store.appendExecutionLog(
+                            ExecutionLogEntry(
+                                timestampEpochMs = System.currentTimeMillis(),
+                                isError = true,
+                                backendLabel = "タイル:${store.getWriteMethodMode().shortLabel}",
+                                message = "${error.javaClass.simpleName}: ${error.message ?: "(no message)"}",
+                            ),
+                        )
                         applyTileVisual(
                             state = Tile.STATE_UNAVAILABLE,
                             subtitle = compactError(error.message),
@@ -102,9 +119,8 @@ class VibeQuickTileService : TileService() {
             val shizukuGateway = ShizukuSettingsGateway(applicationContext)
             val mode = store.getWriteMethodMode()
 
-            val canUseDirect = config.namespace == SettingsNamespace.SYSTEM &&
-                mode != WriteMethodMode.SHIZUKU_ONLY &&
-                directAccessor.canWriteSystemSettings()
+            val canUseDirect = mode != WriteMethodMode.SHIZUKU_ONLY &&
+                directAccessor.hasWriteSecureSettings()
 
             val hybridGateway = HybridSettingsGateway(
                 directAccessor = directAccessor,
@@ -113,7 +129,7 @@ class VibeQuickTileService : TileService() {
             )
 
             try {
-                if (!canUseDirect && mode != WriteMethodMode.SYSTEM_ONLY) {
+                if (!canUseDirect && mode != WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY) {
                     val status = shizukuGateway.awaitBinderReady(timeoutMs = 1500L)
                     if (!status.isBinderAlive) {
                         applyTileVisual(Tile.STATE_UNAVAILABLE, "Shizuku未起動")
@@ -123,8 +139,8 @@ class VibeQuickTileService : TileService() {
                         applyTileVisual(Tile.STATE_UNAVAILABLE, "Shizuku未許可")
                         return@launch
                     }
-                } else if (mode == WriteMethodMode.SYSTEM_ONLY && !canUseDirect) {
-                    applyTileVisual(Tile.STATE_UNAVAILABLE, "標準権限未許可")
+                } else if (mode == WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY && !canUseDirect) {
+                    applyTileVisual(Tile.STATE_UNAVAILABLE, "SECURE権限未許可")
                     return@launch
                 }
 
@@ -165,7 +181,7 @@ class VibeQuickTileService : TileService() {
 
     private fun compactError(message: String?): String = when {
         message == null -> "エラー"
-        message.contains("WRITE_SETTINGS") -> "標準権限未許可"
+        message.contains("WRITE_SECURE_SETTINGS") -> "SECURE権限未許可"
         message.contains("未起動") -> "Shizuku未起動"
         message.contains("未許可") -> "Shizuku未許可"
         else -> "切替失敗"

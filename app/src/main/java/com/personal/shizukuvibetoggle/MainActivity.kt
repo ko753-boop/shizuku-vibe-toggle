@@ -1,5 +1,6 @@
 package com.personal.shizukuvibetoggle
 
+import android.Manifest
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -24,6 +26,12 @@ import com.personal.shizukuvibetoggle.ui.theme.ShizukuVibeToggleTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.onLocationPermissionResult(granted)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,7 +47,12 @@ class MainActivity : ComponentActivity() {
                     onRefreshStatus = { viewModel.refreshShizukuStatus(allowAutoRequest = false) },
                     onRequestShizukuPermission = viewModel::requestShizukuPermission,
                     onOpenShizukuApp = ::openShizukuApp,
-                    onOpenWriteSettingsPermission = ::openWriteSettingsPermission,
+                    onGrantWriteSecureSettingsViaShizuku = viewModel::grantWriteSecureSettingsViaShizuku,
+                    onRunDirectWriteVerification = viewModel::runDirectWriteVerificationOnly,
+                    onRequestLocationPermission = {
+                        locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                    },
+                    onProbeCurrentSsid = viewModel::probeCurrentSsid,
                     onOpenSoundSettings = ::openSoundSettings,
                     onRequestAddQuickTile = ::requestAddQuickSettingsTile,
                     onOpenExactAlarmSettings = ::openExactAlarmSettings,
@@ -63,8 +76,9 @@ class MainActivity : ComponentActivity() {
                     onRestoreOriginalBackup = viewModel::restoreOriginalBackup,
                     onCaptureManualBackup = viewModel::captureManualBackupForCurrentTarget,
                     onClearExecutionLogs = viewModel::clearExecutionLogs,
-                    onSetScheduleEnabled = viewModel::setScheduleEnabled,
-                    onUpdateScheduleTime = viewModel::updateScheduleTime,
+                    onUpsertAutomationRule = viewModel::upsertAutomationRule,
+                    onSetAutomationRuleEnabled = viewModel::setAutomationRuleEnabled,
+                    onDeleteAutomationRule = viewModel::deleteAutomationRule,
                     onConsumeSnackbar = viewModel::consumeSnackbar,
                 )
             }
@@ -87,21 +101,6 @@ class MainActivity : ComponentActivity() {
             startActivity(launchIntent)
         } else {
             Toast.makeText(this, "Shizuku アプリが見つかりません", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun openWriteSettingsPermission() {
-        runCatching {
-            startActivity(
-                Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
-                    data = Uri.parse("package:$packageName")
-                },
-            )
-        }.onFailure {
-            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)) }
-                .onFailure {
-                    Toast.makeText(this, "「システム設定の変更」画面を開けませんでした", Toast.LENGTH_SHORT).show()
-                }
         }
     }
 

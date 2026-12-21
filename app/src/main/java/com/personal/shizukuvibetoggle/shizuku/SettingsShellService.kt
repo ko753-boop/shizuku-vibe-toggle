@@ -66,6 +66,16 @@ class SettingsShellService : ISettingsShellService.Stub {
         return runSettingsCommand(listOf(SETTINGS_BIN, "delete", ns, cleanKey))
     }
 
+    override fun grantPermission(packageName: String?, permission: String?): String {
+        val cleanPkg = validatePackageName(packageName)
+            ?: return "ERR:IllegalArgumentException: 不正なパッケージ名です ($packageName)"
+        val cleanPerm = permission?.trim()
+        if (cleanPerm != ALLOWED_GRANT_PERMISSION) {
+            return "ERR:SecurityException: 許可対象外の権限です ($permission)"
+        }
+        return runSettingsCommand(listOf(PM_BIN, "grant", cleanPkg, cleanPerm))
+    }
+
     private fun validateNamespace(namespaceName: String?): String? {
         val trimmed = namespaceName?.trim()?.lowercase() ?: return null
         return if (trimmed in VALID_NAMESPACES) trimmed else null
@@ -76,6 +86,11 @@ class SettingsShellService : ISettingsShellService.Stub {
         if (trimmed.isEmpty()) return null
         if (trimmed.any { it.isWhitespace() || it == '\u0000' }) return null
         return trimmed
+    }
+
+    private fun validatePackageName(packageName: String?): String? {
+        val trimmed = packageName?.trim() ?: return null
+        return if (PACKAGE_REGEX.matches(trimmed)) trimmed else null
     }
 
     private fun runSettingsCommand(command: List<String>): String {
@@ -159,7 +174,10 @@ class SettingsShellService : ISettingsShellService.Stub {
 
     companion object {
         private const val SETTINGS_BIN = "/system/bin/settings"
+        private const val PM_BIN = "/system/bin/pm"
+        private const val ALLOWED_GRANT_PERMISSION = "android.permission.WRITE_SECURE_SETTINGS"
         private const val COMMAND_TIMEOUT_SECONDS = 15L
         private val VALID_NAMESPACES = setOf("system", "secure", "global")
+        private val PACKAGE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
     }
 }

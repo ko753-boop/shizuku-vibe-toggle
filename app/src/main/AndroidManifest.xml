@@ -4,10 +4,21 @@
 
     <!-- Completely offline: intentionally NO android.permission.INTERNET -->
     <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
         android:name="android.permission.WRITE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Local-only network/Wi-Fi state inspection for automation guard conditions (no INTERNET) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Optional runtime permission: only needed when matching a specific Wi-Fi SSID -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
@@ -55,12 +66,12 @@
                 android:value="true" />
         </service>
 
-        <!-- One-shot AlarmManager receiver (internal only) -->
+        <!-- AlarmManager rule trigger receiver (internal only) -->
         <receiver
             android:name=".schedule.VibeScheduleReceiver"
             android:exported="false" />
 
-        <!-- Re-arm pending future one-shot schedules after reboot (no resident service) -->
+        <!-- Re-arm enabled automation rules after device reboot (event-driven, non-resident) -->
         <receiver
             android:name=".schedule.BootScheduleReceiver"
             android:exported="true">

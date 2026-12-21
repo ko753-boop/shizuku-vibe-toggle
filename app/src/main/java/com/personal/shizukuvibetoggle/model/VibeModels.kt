@@ -1,6 +1,7 @@
 package com.personal.shizukuvibetoggle.model
 
 import kotlinx.serialization.Serializable
+import java.util.UUID
 
 @Serializable
 enum class SettingsNamespace(
@@ -95,8 +96,9 @@ data class OriginalValueBackup(
         this.namespace == namespace && this.key == key
 }
 
+/** Legacy v1.0/v1.1 simple schedule config kept only for one-time migration to AutomationRule list. */
 @Serializable
-data class ScheduleConfig(
+data class LegacyScheduleConfig(
     val offEnabled: Boolean = false,
     val offHour: Int = 23,
     val offMinute: Int = 0,
@@ -109,13 +111,103 @@ data class ScheduleConfig(
     val lastExecutionEpochMs: Long? = null,
 )
 
-enum class ScheduleAction(val actionId: String, val label: String) {
-    APPLY_OFF("apply_off", "OFF適用"),
-    APPLY_ON("apply_on", "ON復帰");
+@Serializable
+enum class RuleAction(val label: String) {
+    APPLY_OFF("OFF値を適用"),
+    APPLY_ON("ON値を適用"),
+    RESTORE_ORIGINAL("元値へ復元"),
+}
+
+@Serializable
+enum class ChargingCondition(val label: String) {
+    ANY("問わない"),
+    CHARGING_ONLY("充電中のみ"),
+    NOT_CHARGING_ONLY("非充電時のみ"),
+}
+
+@Serializable
+enum class WifiCondition(val label: String) {
+    ANY("問わない"),
+    CONNECTED_ONLY("接続中のみ"),
+    DISCONNECTED_ONLY("非接続時のみ"),
+}
+
+@Serializable
+enum class ScreenCondition(val label: String) {
+    ANY("問わない"),
+    SCREEN_OFF_ONLY("画面消灯中のみ"),
+}
+
+@Serializable
+data class RuleGuardConfig(
+    val chargingCondition: ChargingCondition = ChargingCondition.ANY,
+    val wifiCondition: WifiCondition = WifiCondition.ANY,
+    val requiredSsid: String = "",
+    val screenCondition: ScreenCondition = ScreenCondition.ANY,
+    val requireDeviceStill: Boolean = false,
+) {
+    fun hasAnyCondition(): Boolean =
+        chargingCondition != ChargingCondition.ANY ||
+            wifiCondition != WifiCondition.ANY ||
+            requiredSsid.isNotBlank() ||
+            screenCondition != ScreenCondition.ANY ||
+            requireDeviceStill
+
+    fun summaryLabels(): List<String> = buildList {
+        if (chargingCondition != ChargingCondition.ANY) add("充電:${chargingCondition.label}")
+        if (wifiCondition != WifiCondition.ANY) add("Wi-Fi:${wifiCondition.label}")
+        if (requiredSsid.isNotBlank()) add("SSID:${requiredSsid.trim()}")
+        if (screenCondition != ScreenCondition.ANY) add(screenCondition.label)
+        if (requireDeviceStill) add("静止判定")
+    }
+}
+
+@Serializable
+data class AutomationRule(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "",
+    val enabled: Boolean = true,
+    val action: RuleAction = RuleAction.APPLY_OFF,
+    val hour: Int = 23,
+    val minute: Int = 0,
+    /** ISO DayOfWeek values 1 (Mon) .. 7 (Sun). Empty means one-shot. */
+    val repeatDays: Set<Int> = emptySet(),
+    val nextTriggerAtEpochMs: Long? = null,
+    val guard: RuleGuardConfig = RuleGuardConfig(),
+    val lastRunSummary: String? = null,
+    val lastRunEpochMs: Long? = null,
+) {
+    val isRepeating: Boolean
+        get() = repeatDays.isNotEmpty()
+
+    fun displayName(): String = name.trim().ifEmpty { action.label }
+
+    fun repeatSummary(): String {
+        val sorted = repeatDays.filter { it in 1..7 }.toSet()
+        return when (sorted) {
+            emptySet<Int>() -> "単発"
+            ALL_DAYS -> "毎日"
+            WEEKDAYS -> "平日"
+            WEEKENDS -> "週末"
+            else -> sorted.sorted().joinToString("・") { dayLabel(it) }
+        }
+    }
 
     companion object {
-        fun fromActionId(id: String?): ScheduleAction? =
-            entries.firstOrNull { it.actionId == id }
+        val ALL_DAYS: Set<Int> = setOf(1, 2, 3, 4, 5, 6, 7)
+        val WEEKDAYS: Set<Int> = setOf(1, 2, 3, 4, 5)
+        val WEEKENDS: Set<Int> = setOf(6, 7)
+
+        fun dayLabel(isoDay: Int): String = when (isoDay) {
+            1 -> "月"
+            2 -> "火"
+            3 -> "水"
+            4 -> "木"
+            5 -> "金"
+            6 -> "土"
+            7 -> "日"
+            else -> "?"
+        }
     }
 }
 
@@ -144,28 +236,28 @@ enum class WriteMethodMode(
     val description: String,
 ) {
     AUTO(
-        shortLabel = "自動 (標準→Shizuku)",
-        description = "system領域は標準権限(WRITE_SETTINGS)を優先し、失敗時はShizukuへ自動フォールバック",
+        shortLabel = "自動 (直接優先→Shizuku)",
+        description = "WRITE_SECURE_SETTINGS 許可済みなら直接書込を試行し、失敗時のみ Shizuku へフォールバック",
     ),
-    SYSTEM_ONLY(
-        shortLabel = "標準権限のみ",
-        description = "WRITE_SETTINGS のみで system 領域を読み書き (Shizuku不要テスト用)",
+    WRITE_SECURE_SETTINGS_ONLY(
+        shortLabel = "WRITE_SECURE_SETTINGS のみ",
+        description = "Shizuku なしで直接 Settings.System.putInt 等を実行（検証・Shizuku不要運用向け）",
     ),
     SHIZUKU_ONLY(
-        shortLabel = "Shizukuのみ",
-        description = "常に Shizuku UserService 経由で読み書き",
+        shortLabel = "Shizuku のみ",
+        description = "常に Shizuku UserService (UID 2000) 経由で読み書き",
     ),
 }
 
 enum class ExecutionBackend(val label: String) {
-    DIRECT_SYSTEM("標準権限(WRITE_SETTINGS)"),
+    WRITE_SECURE_SETTINGS("WRITE_SECURE_SETTINGS"),
     SHIZUKU("Shizuku"),
 }
 
+@Serializable
 data class ExecutionLogEntry(
     val timestampEpochMs: Long,
     val isError: Boolean,
     val backendLabel: String,
     val message: String,
 )
-

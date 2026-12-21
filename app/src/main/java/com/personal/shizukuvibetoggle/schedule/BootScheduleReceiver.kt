@@ -9,6 +9,6 @@ class BootScheduleReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val appContext = context.applicationContext
-        VibeAlarmScheduler(appContext).rearmPendingAlarms(VibePrefsStore(appContext))
+        VibeAlarmScheduler(appContext).rescheduleAllEnabledRules(VibePrefsStore(appContext))
     }
 }

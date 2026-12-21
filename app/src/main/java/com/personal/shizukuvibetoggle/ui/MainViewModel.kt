@@ -9,10 +9,10 @@ import com.personal.shizukuvibetoggle.data.VibePrefsStore
 import com.personal.shizukuvibetoggle.domain.HybridSettingsGateway
 import com.personal.shizukuvibetoggle.domain.SafeSettingsController
 import com.personal.shizukuvibetoggle.domain.SettingsDiffEngine
+import com.personal.shizukuvibetoggle.model.AutomationRule
 import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
 import com.personal.shizukuvibetoggle.model.OriginalValueBackup
-import com.personal.shizukuvibetoggle.model.ScheduleAction
-import com.personal.shizukuvibetoggle.model.ScheduleConfig
+import com.personal.shizukuvibetoggle.model.RuleAction
 import com.personal.shizukuvibetoggle.model.SettingDiffEntry
 import com.personal.shizukuvibetoggle.model.SettingsNamespace
 import com.personal.shizukuvibetoggle.model.SettingsSnapshot
@@ -20,6 +20,7 @@ import com.personal.shizukuvibetoggle.model.ShizukuStatus
 import com.personal.shizukuvibetoggle.model.SnapshotSettingEntry
 import com.personal.shizukuvibetoggle.model.TargetSettingConfig
 import com.personal.shizukuvibetoggle.model.WriteMethodMode
+import com.personal.shizukuvibetoggle.schedule.RuleGuardEvaluator
 import com.personal.shizukuvibetoggle.schedule.ScheduleTimeCalculator
 import com.personal.shizukuvibetoggle.schedule.VibeAlarmScheduler
 import com.personal.shizukuvibetoggle.shizuku.ShizukuSettingsGateway
@@ -42,8 +43,10 @@ enum class AppTab(val label: String) {
 data class MainUiState(
     val selectedTab: AppTab = AppTab.SCAN,
     val shizukuStatus: ShizukuStatus = ShizukuStatus(),
-    val canWriteSystemSettings: Boolean = false,
+    val hasWriteSecureSettings: Boolean = false,
+    val hasLocationPermission: Boolean = false,
     val writeMethodMode: WriteMethodMode = WriteMethodMode.AUTO,
+    val selfGrantTestSummary: String? = null,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,
     val snackbarMessage: String? = null,
@@ -71,36 +74,30 @@ data class MainUiState(
     // Backup safety
     val originalBackup: OriginalValueBackup? = null,
 
-    // One-shot AlarmManager schedule
-    val scheduleConfig: ScheduleConfig = ScheduleConfig(),
+    // Multi-rule automation
+    val automationRules: List<AutomationRule> = emptyList(),
     val canScheduleExactAlarms: Boolean = true,
 ) {
-    fun canWriteNamespace(namespace: SettingsNamespace): Boolean {
-        val directAvailable = namespace == SettingsNamespace.SYSTEM && canWriteSystemSettings
-        return when (writeMethodMode) {
-            WriteMethodMode.AUTO -> directAvailable || shizukuStatus.isReady
-            WriteMethodMode.SYSTEM_ONLY -> directAvailable
-            WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
-        }
+    fun canWriteAnyNamespace(): Boolean = when (writeMethodMode) {
+        WriteMethodMode.AUTO -> hasWriteSecureSettings || shizukuStatus.isReady
+        WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY -> hasWriteSecureSettings
+        WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
     }
 
-    fun canReadNamespace(namespace: SettingsNamespace): Boolean {
-        val directReadable = namespace == SettingsNamespace.SYSTEM
-        return when (writeMethodMode) {
-            WriteMethodMode.AUTO -> directReadable || shizukuStatus.isReady
-            WriteMethodMode.SYSTEM_ONLY -> directReadable
-            WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
-        }
+    fun canReadAnyNamespace(): Boolean = when (writeMethodMode) {
+        WriteMethodMode.AUTO -> true
+        WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY -> true
+        WriteMethodMode.SHIZUKU_ONLY -> shizukuStatus.isReady
     }
 
     val canOperateSavedTarget: Boolean
-        get() = !isBusy && savedTarget.isConfigured() && canWriteNamespace(savedTarget.namespace)
+        get() = !isBusy && savedTarget.isConfigured() && canWriteAnyNamespace()
 
     val canReadSavedTarget: Boolean
-        get() = !isBusy && savedTarget.isConfigured() && canReadNamespace(savedTarget.namespace)
+        get() = !isBusy && savedTarget.isConfigured() && canReadAnyNamespace()
 
     val canRestoreBackup: Boolean
-        get() = !isBusy && originalBackup != null && canWriteNamespace(originalBackup.namespace)
+        get() = !isBusy && originalBackup != null && canWriteAnyNamespace()
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -165,15 +162,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onResume() {
-        val schedule = store.getScheduleConfig()
+        val rules = store.getAutomationRules()
         val backup = store.getBackup()
-        val canWriteSystem = directAccessor.canWriteSystemSettings()
+        val logs = store.getExecutionLogs()
+        val hasSecurePerm = directAccessor.hasWriteSecureSettings()
+        val hasLocation = RuleGuardEvaluator.isLocationPermissionGranted(getApplication())
         val mode = store.getWriteMethodMode()
         _uiState.update {
             it.copy(
-                scheduleConfig = schedule,
+                automationRules = rules,
                 originalBackup = backup,
-                canWriteSystemSettings = canWriteSystem,
+                executionLogs = logs,
+                hasWriteSecureSettings = hasSecurePerm,
+                hasLocationPermission = hasLocation,
                 writeMethodMode = mode,
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
             )
@@ -185,8 +186,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onStop() {
-        // Release the non-daemon Shizuku UserService cleanly when leaving the screen
         shizukuGateway.releaseConnectionAsync()
+    }
+
+    fun onLocationPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(hasLocationPermission = granted) }
+        postMessage(
+            if (granted) "位置情報権限が許可されました（Wi-Fi SSID判定が有効です）"
+            else "位置情報権限が拒否されました（SSID指定条件は判定できません）",
+        )
+    }
+
+    fun probeCurrentSsid(): String? {
+        val probe = RuleGuardEvaluator.probeWifiSsid(getApplication())
+        return when {
+            !probe.wifiConnected -> {
+                postMessage("現在 Wi-Fi に接続されていません")
+                null
+            }
+            !probe.locationPermissionGranted -> {
+                postMessage("SSID の取得には位置情報権限が必要です")
+                null
+            }
+            probe.ssid == null -> {
+                postMessage("SSID を取得できませんでした（端末の位置情報サービスONを確認してください）")
+                null
+            }
+            else -> {
+                postMessage("現在の SSID「${probe.ssid}」を取得しました")
+                probe.ssid
+            }
+        }
     }
 
     fun selectTab(tab: AppTab) {
@@ -198,6 +228,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearExecutionLogs() {
+        store.clearExecutionLogs()
         _uiState.update { it.copy(executionLogs = emptyList()) }
     }
 
@@ -207,7 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 writeMethodMode = mode,
-                canWriteSystemSettings = directAccessor.canWriteSystemSettings(),
+                hasWriteSecureSettings = directAccessor.hasWriteSecureSettings(),
             )
         }
         postMessage("書込方式を「${mode.shortLabel}」に変更しました")
@@ -218,11 +249,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshShizukuStatus(allowAutoRequest: Boolean = false) {
         val status = shizukuGateway.queryStatus()
-        val canWriteSystem = directAccessor.canWriteSystemSettings()
+        val hasSecurePerm = directAccessor.hasWriteSecureSettings()
+        val hasLocation = RuleGuardEvaluator.isLocationPermissionGranted(getApplication())
         _uiState.update {
             it.copy(
                 shizukuStatus = status,
-                canWriteSystemSettings = canWriteSystem,
+                hasWriteSecureSettings = hasSecurePerm,
+                hasLocationPermission = hasLocation,
             )
         }
 
@@ -250,6 +283,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!launched) {
             postMessage("Shizuku 権限リクエストの起動に失敗しました（Shizuku v11以降が必要です）")
         }
+    }
+
+    /**
+     * Uses Shizuku once to run `pm grant <pkg> android.permission.WRITE_SECURE_SETTINGS`,
+     * then verifies the permission and runs a non-destructive direct-write test.
+     */
+    fun grantWriteSecureSettingsViaShizuku() {
+        runBusy("Shizuku で WRITE_SECURE_SETTINGS を付与中...") {
+            val grantResult = shizukuGateway.grantWriteSecureSettings()
+            val grantedNow = directAccessor.hasWriteSecureSettings()
+            _uiState.update { it.copy(hasWriteSecureSettings = grantedNow) }
+            VibeQuickTileService.requestTileUpdate(getApplication())
+
+            grantResult.fold(
+                onSuccess = {
+                    val grantLine = if (grantedNow) {
+                        "pm grant 成功: WRITE_SECURE_SETTINGS が許可されました"
+                    } else {
+                        "pm grant は終了コード0でしたが、checkSelfPermission は未許可のままです"
+                    }
+
+                    val testLine = if (grantedNow) {
+                        runNonDestructiveDirectWriteTest()
+                    } else {
+                        "直接書込テスト: スキップ（権限未反映）"
+                    }
+
+                    val combined = "$grantLine / $testLine"
+                    val isErr = !grantedNow || testLine.contains("失敗")
+                    _uiState.update { it.copy(selfGrantTestSummary = combined) }
+                    appendLog(isError = isErr, backend = "自己権限付与", message = combined)
+                    postMessage(combined)
+                },
+                onFailure = { err ->
+                    val detail = formatDetailedError(err)
+                    val msg = "pm grant 失敗: $detail"
+                    _uiState.update { it.copy(selfGrantTestSummary = msg) }
+                    appendLog(isError = true, backend = "自己権限付与", message = msg)
+                    postMessage(msg)
+                },
+            )
+        }
+    }
+
+    /**
+     * Runs a safe non-destructive direct-write test using WRITE_SECURE_SETTINGS
+     * (re-writes the current live value without altering user's vibration state).
+     */
+    fun runDirectWriteVerificationOnly() {
+        runBusy("WRITE_SECURE_SETTINGS 直接書込テスト中...") {
+            val grantedNow = directAccessor.hasWriteSecureSettings()
+            _uiState.update { it.copy(hasWriteSecureSettings = grantedNow) }
+            val resultText = if (!grantedNow) {
+                "直接書込テスト失敗: WRITE_SECURE_SETTINGS が未許可です"
+            } else {
+                runNonDestructiveDirectWriteTest()
+            }
+            val isErr = resultText.contains("失敗")
+            _uiState.update { it.copy(selfGrantTestSummary = resultText) }
+            appendLog(isError = isErr, backend = "WRITE_SECURE_SETTINGS", message = resultText)
+            postMessage(resultText)
+        }
+    }
+
+    private fun runNonDestructiveDirectWriteTest(): String {
+        val target = _uiState.value.savedTarget
+        val testNamespace = if (target.isConfigured()) target.namespace else SettingsNamespace.SYSTEM
+        val testKey = if (target.isConfigured()) target.key else DEFAULT_TEST_KEY
+
+        val currentVal = directAccessor.getValue(testNamespace, testKey).getOrElse { err ->
+            return "直接読取テスト失敗 (${testNamespace.cliName}/$testKey): ${formatDetailedError(err)}"
+        }
+        val valueToWrite = currentVal ?: if (target.isConfigured()) target.onValue else "2"
+        val putResult = directAccessor.putValue(testNamespace, testKey, valueToWrite)
+        return putResult.fold(
+            onSuccess = {
+                "直接書込テスト成功 (${testNamespace.cliName}/$testKey = $valueToWrite / Shizuku不要で動作可能)"
+            },
+            onFailure = { err ->
+                "直接書込テスト失敗 (${testNamespace.cliName}/$testKey = $valueToWrite): ${formatDetailedError(err)}"
+            },
+        )
     }
 
     // --- Snapshot & Diff Scanner ---
@@ -643,87 +758,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- One-Shot AlarmManager Schedule ---
+    // --- Multi-Rule Automation CRUD ---
 
-    fun setScheduleEnabled(action: ScheduleAction, enabled: Boolean) {
+    fun upsertAutomationRule(draft: AutomationRule) {
         val state = _uiState.value
-        if (enabled && !state.savedTarget.isConfigured()) {
-            postMessage("先に「切替・タイル」タブで対象キーとON/OFFの値を保存してください")
+        val needsTarget = draft.action != RuleAction.RESTORE_ORIGINAL
+        if (draft.enabled && needsTarget && !state.savedTarget.isConfigured()) {
+            postMessage("先に「切替・タイル」タブで対象キーとON/OFF値を保存してください")
             return
         }
 
-        val current = state.scheduleConfig
-        val updated = if (enabled) {
-            val hour = if (action == ScheduleAction.APPLY_OFF) current.offHour else current.onHour
-            val minute = if (action == ScheduleAction.APPLY_OFF) current.offMinute else current.onMinute
-            val scheduled = scheduler.scheduleOneShot(action, hour, minute)
-            val timeText = ScheduleTimeCalculator.formatEpochDateTime(scheduled.triggerAtEpochMs)
-            val exactNote = if (scheduled.isExact) "" else "（正確なアラーム未許可のため概算時刻）"
-            postMessage("${action.label}を $timeText に単発予約しました$exactNote")
+        val normalized = draft.copy(
+            name = draft.name.trim(),
+            guard = draft.guard.copy(requiredSsid = draft.guard.requiredSsid.trim()),
+        )
 
-            when (action) {
-                ScheduleAction.APPLY_OFF -> current.copy(
-                    offEnabled = true,
-                    offTriggerAtEpochMs = scheduled.triggerAtEpochMs,
-                )
-                ScheduleAction.APPLY_ON -> current.copy(
-                    onEnabled = true,
-                    onTriggerAtEpochMs = scheduled.triggerAtEpochMs,
-                )
-            }
+        val finalRule = if (normalized.enabled) {
+            val scheduled = scheduler.scheduleRule(normalized)
+            val timeText = ScheduleTimeCalculator.formatEpochDateTimeWithDay(scheduled.triggerAtEpochMs)
+            val exactNote = if (scheduled.isExact) "" else "（正確なアラーム未許可のため概算時刻）"
+            postMessage("ルール「${normalized.displayName()}」を $timeText に予約しました$exactNote")
+            normalized.copy(nextTriggerAtEpochMs = scheduled.triggerAtEpochMs)
         } else {
-            scheduler.cancel(action)
-            postMessage("${action.label}の単発予約を解除しました")
-            when (action) {
-                ScheduleAction.APPLY_OFF -> current.copy(
-                    offEnabled = false,
-                    offTriggerAtEpochMs = null,
-                )
-                ScheduleAction.APPLY_ON -> current.copy(
-                    onEnabled = false,
-                    onTriggerAtEpochMs = null,
-                )
-            }
+            scheduler.cancelRule(normalized.id)
+            postMessage("ルール「${normalized.displayName()}」を保存しました（無効）")
+            normalized.copy(nextTriggerAtEpochMs = null)
         }
 
-        store.saveScheduleConfig(updated)
+        val currentRules = store.getAutomationRules()
+        val updatedRules = if (currentRules.any { it.id == finalRule.id }) {
+            currentRules.map { if (it.id == finalRule.id) finalRule else it }
+        } else {
+            currentRules + finalRule
+        }.sortedWith(compareBy<AutomationRule> { it.hour }.thenBy { it.minute })
+
+        store.saveAutomationRules(updatedRules)
         _uiState.update {
             it.copy(
-                scheduleConfig = updated,
+                automationRules = updatedRules,
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
             )
         }
     }
 
-    fun updateScheduleTime(action: ScheduleAction, hour: Int, minute: Int) {
-        val current = _uiState.value.scheduleConfig
-        val wasEnabled = when (action) {
-            ScheduleAction.APPLY_OFF -> current.offEnabled
-            ScheduleAction.APPLY_ON -> current.onEnabled
-        }
+    fun setAutomationRuleEnabled(ruleId: String, enabled: Boolean) {
+        val currentRules = store.getAutomationRules()
+        val targetRule = currentRules.firstOrNull { it.id == ruleId } ?: return
+        upsertAutomationRule(targetRule.copy(enabled = enabled))
+    }
 
-        var updated = when (action) {
-            ScheduleAction.APPLY_OFF -> current.copy(offHour = hour, offMinute = minute)
-            ScheduleAction.APPLY_ON -> current.copy(onHour = hour, onMinute = minute)
-        }
-
-        if (wasEnabled) {
-            val scheduled = scheduler.scheduleOneShot(action, hour, minute)
-            updated = when (action) {
-                ScheduleAction.APPLY_OFF -> updated.copy(offTriggerAtEpochMs = scheduled.triggerAtEpochMs)
-                ScheduleAction.APPLY_ON -> updated.copy(onTriggerAtEpochMs = scheduled.triggerAtEpochMs)
-            }
-            val timeText = ScheduleTimeCalculator.formatEpochDateTime(scheduled.triggerAtEpochMs)
-            postMessage("${action.label}の単発予約を $timeText に更新しました")
-        }
-
-        store.saveScheduleConfig(updated)
-        _uiState.update {
-            it.copy(
-                scheduleConfig = updated,
-                canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
-            )
-        }
+    fun deleteAutomationRule(ruleId: String) {
+        val currentRules = store.getAutomationRules()
+        val targetRule = currentRules.firstOrNull { it.id == ruleId } ?: return
+        scheduler.cancelRule(ruleId)
+        val updated = currentRules.filterNot { it.id == ruleId }
+        store.saveAutomationRules(updated)
+        _uiState.update { it.copy(automationRules = updated) }
+        postMessage("ルール「${targetRule.displayName()}」を削除しました")
     }
 
     // --- Internal helpers ---
@@ -731,10 +822,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadPersistedState() {
         val target = store.getTargetConfig()
         val backup = store.getBackup()
-        val schedule = store.getScheduleConfig()
+        val rules = store.getAutomationRules()
+        val logs = store.getExecutionLogs()
         val lastKnown = store.getLastKnownValue()
         val mode = store.getWriteMethodMode()
-        val canWriteSystem = directAccessor.canWriteSystemSettings()
+        val hasSecurePerm = directAccessor.hasWriteSecureSettings()
+        val hasLocation = RuleGuardEvaluator.isLocationPermissionGranted(getApplication())
 
         _uiState.update {
             it.copy(
@@ -745,9 +838,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 editOffValue = target.offValue,
                 currentLiveValue = lastKnown,
                 originalBackup = backup,
-                scheduleConfig = schedule,
+                automationRules = rules,
+                executionLogs = logs,
                 writeMethodMode = mode,
-                canWriteSystemSettings = canWriteSystem,
+                hasWriteSecureSettings = hasSecurePerm,
+                hasLocationPermission = hasLocation,
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
             )
         }
@@ -809,9 +904,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             backendLabel = backend,
             message = message,
         )
-        _uiState.update { state ->
-            state.copy(executionLogs = (listOf(entry) + state.executionLogs).take(MAX_LOG_ENTRIES))
-        }
+        val updated = store.appendExecutionLog(entry)
+        _uiState.update { it.copy(executionLogs = updated) }
     }
 
     private fun formatDetailedError(error: Throwable): String {
@@ -826,6 +920,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val MAX_SNAPSHOT_DISPLAY_COUNT = 200
-        private const val MAX_LOG_ENTRIES = 12
+        private const val DEFAULT_TEST_KEY = "VIB_FEEDBACK_MAGNITUDE"
     }
 }

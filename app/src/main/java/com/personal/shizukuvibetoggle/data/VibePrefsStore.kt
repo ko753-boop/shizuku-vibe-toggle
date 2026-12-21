@@ -2,17 +2,21 @@ package com.personal.shizukuvibetoggle.data
 
 import android.content.Context
 import com.personal.shizukuvibetoggle.domain.BackupRepository
+import com.personal.shizukuvibetoggle.model.AutomationRule
+import com.personal.shizukuvibetoggle.model.ExecutionLogEntry
+import com.personal.shizukuvibetoggle.model.LegacyScheduleConfig
 import com.personal.shizukuvibetoggle.model.OriginalValueBackup
-import com.personal.shizukuvibetoggle.model.ScheduleConfig
+import com.personal.shizukuvibetoggle.model.RuleAction
 import com.personal.shizukuvibetoggle.model.SettingsSnapshot
 import com.personal.shizukuvibetoggle.model.TargetSettingConfig
+import com.personal.shizukuvibetoggle.model.WriteMethodMode
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 
 /**
  * Local-only persistence for target key settings, original-value backup,
- * one-shot alarm schedule, and captured settings snapshots.
+ * multi-rule automation list, execution logs, and captured settings snapshots.
  */
 class VibePrefsStore(
     context: Context,
@@ -48,14 +52,51 @@ class VibePrefsStore(
         prefs.edit().remove(KEY_ORIGINAL_BACKUP).apply()
     }
 
-    fun getScheduleConfig(): ScheduleConfig {
-        val raw = prefs.getString(KEY_SCHEDULE_CONFIG, null) ?: return ScheduleConfig()
-        return runCatching { json.decodeFromString<ScheduleConfig>(raw) }
-            .getOrDefault(ScheduleConfig())
+    fun getAutomationRules(): List<AutomationRule> {
+        val raw = prefs.getString(KEY_AUTOMATION_RULES, null)
+        if (raw != null) {
+            return runCatching { json.decodeFromString<List<AutomationRule>>(raw) }
+                .getOrDefault(emptyList())
+        }
+
+        // One-time migration from legacy v1.0/v1.1 simple off/on schedule if present
+        val legacyRaw = prefs.getString(KEY_LEGACY_SCHEDULE_CONFIG, null) ?: return emptyList()
+        val legacy = runCatching { json.decodeFromString<LegacyScheduleConfig>(legacyRaw) }.getOrNull()
+            ?: return emptyList()
+        val migrated = buildList {
+            if (legacy.offEnabled || legacy.offHour != 23 || legacy.offMinute != 0) {
+                add(
+                    AutomationRule(
+                        name = "夜間OFF (移行)",
+                        enabled = legacy.offEnabled,
+                        action = RuleAction.APPLY_OFF,
+                        hour = legacy.offHour,
+                        minute = legacy.offMinute,
+                        repeatDays = emptySet(),
+                        nextTriggerAtEpochMs = legacy.offTriggerAtEpochMs,
+                    ),
+                )
+            }
+            if (legacy.onEnabled || legacy.onHour != 7 || legacy.onMinute != 0) {
+                add(
+                    AutomationRule(
+                        name = "朝ON復帰 (移行)",
+                        enabled = legacy.onEnabled,
+                        action = RuleAction.APPLY_ON,
+                        hour = legacy.onHour,
+                        minute = legacy.onMinute,
+                        repeatDays = emptySet(),
+                        nextTriggerAtEpochMs = legacy.onTriggerAtEpochMs,
+                    ),
+                )
+            }
+        }
+        saveAutomationRules(migrated)
+        return migrated
     }
 
-    fun saveScheduleConfig(config: ScheduleConfig) {
-        prefs.edit().putString(KEY_SCHEDULE_CONFIG, json.encodeToString(config)).apply()
+    fun saveAutomationRules(rules: List<AutomationRule>) {
+        prefs.edit().putString(KEY_AUTOMATION_RULES, json.encodeToString(rules)).apply()
     }
 
     fun getLastKnownValue(): String? {
@@ -71,16 +112,30 @@ class VibePrefsStore(
         }
     }
 
-    fun getWriteMethodMode(): com.personal.shizukuvibetoggle.model.WriteMethodMode {
-        val raw = prefs.getString(KEY_WRITE_METHOD_MODE, null)
-            ?: return com.personal.shizukuvibetoggle.model.WriteMethodMode.AUTO
-        return runCatching {
-            com.personal.shizukuvibetoggle.model.WriteMethodMode.valueOf(raw)
-        }.getOrDefault(com.personal.shizukuvibetoggle.model.WriteMethodMode.AUTO)
+    fun getWriteMethodMode(): WriteMethodMode {
+        val raw = prefs.getString(KEY_WRITE_METHOD_MODE, null) ?: return WriteMethodMode.AUTO
+        if (raw == "SYSTEM_ONLY") return WriteMethodMode.WRITE_SECURE_SETTINGS_ONLY
+        return runCatching { WriteMethodMode.valueOf(raw) }.getOrDefault(WriteMethodMode.AUTO)
     }
 
-    fun saveWriteMethodMode(mode: com.personal.shizukuvibetoggle.model.WriteMethodMode) {
+    fun saveWriteMethodMode(mode: WriteMethodMode) {
         prefs.edit().putString(KEY_WRITE_METHOD_MODE, mode.name).apply()
+    }
+
+    fun getExecutionLogs(): List<ExecutionLogEntry> {
+        val raw = prefs.getString(KEY_EXECUTION_LOGS, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<ExecutionLogEntry>>(raw) }
+            .getOrDefault(emptyList())
+    }
+
+    fun appendExecutionLog(entry: ExecutionLogEntry): List<ExecutionLogEntry> {
+        val updated = (listOf(entry) + getExecutionLogs()).take(MAX_PERSISTED_LOGS)
+        prefs.edit().putString(KEY_EXECUTION_LOGS, json.encodeToString(updated)).apply()
+        return updated
+    }
+
+    fun clearExecutionLogs() {
+        prefs.edit().remove(KEY_EXECUTION_LOGS).apply()
     }
 
     fun loadSnapshot(slot: Int): SettingsSnapshot? {
@@ -115,8 +170,11 @@ class VibePrefsStore(
         private const val PREFS_NAME = "shizuku_vibe_toggle_prefs"
         private const val KEY_TARGET_CONFIG = "target_config_json"
         private const val KEY_ORIGINAL_BACKUP = "original_backup_json"
-        private const val KEY_SCHEDULE_CONFIG = "schedule_config_json"
+        private const val KEY_LEGACY_SCHEDULE_CONFIG = "schedule_config_json"
+        private const val KEY_AUTOMATION_RULES = "automation_rules_json"
         private const val KEY_LAST_KNOWN_VALUE = "last_known_value"
         private const val KEY_WRITE_METHOD_MODE = "write_method_mode"
+        private const val KEY_EXECUTION_LOGS = "execution_logs_json"
+        private const val MAX_PERSISTED_LOGS = 30
     }
 }

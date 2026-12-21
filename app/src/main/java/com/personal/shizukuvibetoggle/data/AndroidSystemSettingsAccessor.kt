@@ -1,55 +1,78 @@
 package com.personal.shizukuvibetoggle.data
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.provider.Settings
-import com.personal.shizukuvibetoggle.domain.DirectSystemSettingsAccessor
+import com.personal.shizukuvibetoggle.domain.DirectSettingsAccessor
+import com.personal.shizukuvibetoggle.model.SettingsNamespace
 
 /**
- * Reads and writes Android `system` namespace settings directly via ContentResolver / Settings.System
- * using the standard WRITE_SETTINGS ("Modify system settings") permission.
+ * Directly reads and writes Android settings via ContentResolver / Settings.{System,Secure,Global}
+ * using WRITE_SECURE_SETTINGS (granted once via Shizuku or ADB `pm grant`).
  */
 class AndroidSystemSettingsAccessor(
     context: Context,
-) : DirectSystemSettingsAccessor {
+) : DirectSettingsAccessor {
 
     private val appContext = context.applicationContext
 
-    override fun canWriteSystemSettings(): Boolean {
-        return runCatching { Settings.System.canWrite(appContext) }.getOrDefault(false)
+    override fun hasWriteSecureSettings(): Boolean {
+        return runCatching {
+            appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
     }
 
-    override fun getSystemValue(key: String): Result<String?> {
+    override fun getValue(namespace: SettingsNamespace, key: String): Result<String?> {
         return try {
-            val value = Settings.System.getString(appContext.contentResolver, key)
+            val resolver = appContext.contentResolver
+            val value = when (namespace) {
+                SettingsNamespace.SYSTEM -> Settings.System.getString(resolver, key)
+                SettingsNamespace.SECURE -> Settings.Secure.getString(resolver, key)
+                SettingsNamespace.GLOBAL -> Settings.Global.getString(resolver, key)
+            }
             Result.success(value)
         } catch (t: Throwable) {
             Result.failure(t)
         }
     }
 
-    override fun putSystemValue(key: String, value: String): Result<Unit> {
-        if (!canWriteSystemSettings()) {
+    override fun putValue(namespace: SettingsNamespace, key: String, value: String): Result<Unit> {
+        if (!hasWriteSecureSettings()) {
             return Result.failure(
-                SecurityException("システム設定の変更 (WRITE_SETTINGS) 権限が未許可です"),
+                SecurityException("WRITE_SECURE_SETTINGS 権限が未許可です"),
             )
         }
         return try {
             val resolver = appContext.contentResolver
             val intValue = value.toIntOrNull()
-            val wrote = if (intValue != null) {
-                Settings.System.putInt(resolver, key, intValue)
-            } else {
-                Settings.System.putString(resolver, key, value)
+            val wrote = when (namespace) {
+                SettingsNamespace.SYSTEM -> if (intValue != null) {
+                    Settings.System.putInt(resolver, key, intValue)
+                } else {
+                    Settings.System.putString(resolver, key, value)
+                }
+                SettingsNamespace.SECURE -> if (intValue != null) {
+                    Settings.Secure.putInt(resolver, key, intValue)
+                } else {
+                    Settings.Secure.putString(resolver, key, value)
+                }
+                SettingsNamespace.GLOBAL -> if (intValue != null) {
+                    Settings.Global.putInt(resolver, key, intValue)
+                } else {
+                    Settings.Global.putString(resolver, key, value)
+                }
             }
             if (!wrote) {
                 val methodName = if (intValue != null) "putInt" else "putString"
                 return Result.failure(
-                    IllegalStateException("Settings.System.$methodName が false を返しました (key=$key, value=$value)"),
+                    IllegalStateException("Settings.${namespace.cliName}.$methodName が false を返しました (key=$key, value=$value)"),
                 )
             }
 
-            // Read back to verify the OEM/system actually accepted the new value
-            val readBack = Settings.System.getString(resolver, key)
+            // Read back to verify the system actually accepted and persisted the new value
+            val readBack = getValue(namespace, key).getOrNull()
             val verified = if (intValue != null) {
                 readBack == value || readBack?.toIntOrNull() == intValue
             } else {
@@ -57,7 +80,7 @@ class AndroidSystemSettingsAccessor(
             }
             if (!verified) {
                 return Result.failure(
-                    IllegalStateException("Settings.System 書込後の値が一致しません (期待=$value, 実測=$readBack)"),
+                    IllegalStateException("直接書込後の検証不一致 (期待=$value, 実測=$readBack)"),
                 )
             }
 
@@ -67,17 +90,22 @@ class AndroidSystemSettingsAccessor(
         }
     }
 
-    override fun deleteSystemValue(key: String): Result<Unit> {
-        if (!canWriteSystemSettings()) {
+    override fun deleteValue(namespace: SettingsNamespace, key: String): Result<Unit> {
+        if (!hasWriteSecureSettings()) {
             return Result.failure(
-                SecurityException("システム設定の変更 (WRITE_SETTINGS) 権限が未許可です"),
+                SecurityException("WRITE_SECURE_SETTINGS 権限が未許可です"),
             )
         }
         return try {
-            val wrote = Settings.System.putString(appContext.contentResolver, key, null)
+            val resolver = appContext.contentResolver
+            val wrote = when (namespace) {
+                SettingsNamespace.SYSTEM -> Settings.System.putString(resolver, key, null)
+                SettingsNamespace.SECURE -> Settings.Secure.putString(resolver, key, null)
+                SettingsNamespace.GLOBAL -> Settings.Global.putString(resolver, key, null)
+            }
             if (!wrote) {
                 Result.failure(
-                    IllegalStateException("Settings.System.putString(null) が false を返しました (key=$key)"),
+                    IllegalStateException("Settings.${namespace.cliName}.putString(null) が false を返しました (key=$key)"),
                 )
             } else {
                 Result.success(Unit)
